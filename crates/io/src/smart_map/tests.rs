@@ -2313,3 +2313,92 @@ fn render_filters_made_in_photocraft_are_written() {
     assert!(item_for_filter(&sf("filter.render.lensFlare", json!({"lens": "fisheye"}))).unwrap_err().contains("fisheye"));
     assert!(item_for_filter(&sf("filter.render.clouds", json!({"foreground": "red"}))).is_err());
 }
+
+fn color_balance(shadows: [i32; 3], midtones: [i32; 3], highlights: [i32; 3], preserve: bool) -> Descriptor {
+    let tone = |t: [i32; 3]| Value::List(t.iter().map(|v| Value::Integer(*v)).collect());
+    Descriptor::new("ClrB").with("ShdL", tone(shadows)).with("MdtL", tone(midtones)).with("HghL", tone(highlights)).with("PrsL", Value::Boolean(preserve))
+}
+
+/// Color Balance as a Photoshop 2025 leather mockup stores it (filterID `ClrB`, 1131180610).
+#[test]
+fn color_balance_maps_to_the_command_and_round_trips() {
+    assert_eq!(code(b"ClrB"), 1_131_180_610);
+    let src = ps_item("Color Balance...", color_balance([0, 0, 0], [0, 0, -35], [0, 0, 0], true), code(b"ClrB"));
+    let f = filter_from_item(&src);
+    assert_eq!(f.command, "image.adjustments.colorBalance");
+    assert_eq!(f.params, json!({"shadows": [0, 0, 0], "midtones": [0, 0, -35], "highlights": [0, 0, 0], "preserveLuminosity": true}));
+    assert_eq!(item_for_filter(&f).unwrap(), src);
+    // Our params round and clamp to the longs Photoshop stores.
+    let p = sf("image.adjustments.colorBalance", json!({"midtones": [101.4, -7.6, 0], "preserveLuminosity": false}));
+    let back = filter_from_item(&item_for_filter(&p).unwrap());
+    assert_eq!(back.params, json!({"shadows": [0, 0, 0], "midtones": [100, -8, 0], "highlights": [0, 0, 0], "preserveLuminosity": false}));
+}
+
+#[test]
+fn odd_color_balance_stays_verbatim_and_bad_params_fail() {
+    let id = code(b"ClrB");
+    let extra = color_balance([0; 3], [0; 3], [0; 3], true).with("Xtra", Value::Integer(1));
+    let short = Descriptor::new("ClrB")
+        .with("ShdL", Value::List(vec![Value::Integer(0); 2]))
+        .with("MdtL", Value::List(vec![Value::Integer(0); 3]))
+        .with("HghL", Value::List(vec![Value::Integer(0); 3]))
+        .with("PrsL", Value::Boolean(true));
+    for fltr in [color_balance([0, 0, 101], [0; 3], [0; 3], true), extra, short, Descriptor::new("ClrB")] {
+        let src = ps_item("Color Balance...", fltr, id);
+        let f = filter_from_item(&src);
+        assert_eq!(f.command, UNSUPPORTED_FILTER);
+        assert_eq!(item_for_filter(&f).unwrap(), src);
+    }
+    for bad in
+        [json!({"shadows": [1, 2]}), json!({"midtones": "x"}), json!({"preserveLuminosity": 3}), json!({"tint": 1}), json!({"highlights": [f64::NAN, 0, 0]})]
+    {
+        assert!(item_for_filter(&sf("image.adjustments.colorBalance", bad.clone())).is_err(), "{bad}");
+    }
+}
+
+fn brightness_contrast(brightness: i32, contrast: i32, modern: bool, legacy: bool) -> Descriptor {
+    let d = Descriptor::new("BrgC").with("Brgh", Value::Integer(brightness)).with("Cntr", Value::Integer(contrast));
+    let d = if modern { d.with("brightnessMode", enumv("brightnessModeType", "brightnessModeModern")) } else { d };
+    d.with("useLegacy", Value::Boolean(legacy))
+}
+
+/// Brightness/Contrast as a Photoshop 2025 LED sign mockup stores it (filterID `BrgC`, 1114793795).
+#[test]
+fn brightness_contrast_maps_to_the_command_and_round_trips() {
+    assert_eq!(code(b"BrgC"), 1_114_793_795);
+    let src = ps_item("Brightness/&Contrast...", brightness_contrast(-15, 60, true, false), code(b"BrgC"));
+    let f = filter_from_item(&src);
+    assert_eq!(f.command, "image.adjustments.brightnessContrast");
+    assert_eq!(f.params, json!({"brightness": -15, "contrast": 60, "legacy": false}));
+    assert_eq!(item_for_filter(&f).unwrap(), src);
+    // Legacy is written without `brightnessMode`; our params round and clamp to the dialog's longs.
+    let legacy = ps_item("Brightness/&Contrast...", brightness_contrast(20, -80, false, true), code(b"BrgC"));
+    let f = filter_from_item(&legacy);
+    assert_eq!(f.params, json!({"brightness": 20, "contrast": -80, "legacy": true}));
+    assert_eq!(item_for_filter(&f).unwrap(), legacy);
+    let p = sf("image.adjustments.brightnessContrast", json!({"brightness": 200.4, "contrast": -70.6}));
+    let back = filter_from_item(&item_for_filter(&p).unwrap());
+    assert_eq!(back.params, json!({"brightness": 150, "contrast": -50, "legacy": false}));
+}
+
+#[test]
+fn odd_brightness_contrast_stays_verbatim_and_bad_params_fail() {
+    let id = code(b"BrgC");
+    let other_mode = brightness_contrast(0, 0, false, false).with("brightnessMode", enumv("brightnessModeType", "brightnessModeFuture"));
+    for fltr in [
+        brightness_contrast(0, -60, true, false),
+        brightness_contrast(151, 0, true, false),
+        brightness_contrast(0, 0, true, true),
+        brightness_contrast(0, 0, true, false).with("Xtra", Value::Integer(1)),
+        other_mode,
+        Descriptor::new("BrgC").with("Brgh", Value::Integer(1)),
+    ] {
+        let src = ps_item("Brightness/&Contrast...", fltr, id);
+        let f = filter_from_item(&src);
+        assert_eq!(f.command, UNSUPPORTED_FILTER);
+        assert_eq!(item_for_filter(&f).unwrap(), src);
+    }
+    for bad in [json!({"legacy": 3}), json!({"gamma": 1})] {
+        assert!(item_for_filter(&sf("image.adjustments.brightnessContrast", bad.clone())).is_err(), "{bad}");
+    }
+}

@@ -36,9 +36,15 @@ fn every_compositor_pipeline_builds() {
     // rather than `Auto`: without `dxcompiler.dll`, as on the Windows runners, `Auto` falls back to
     // FXC and built every pipeline with FXC a second time (#15929), while a DXC that does not load
     // leaves DX12 out of that pass.
+    //
+    // On Windows `WGPU_BACKEND` keeps backends out of the run, as it does for every other GPU test
+    // (#9110): with an Intel GPU, `dx12` keeps out its Vulkan driver, which takes the process down
+    // (#4). Elsewhere the run covers every backend whatever it says: the Linux GPU gate sets
+    // `vulkan` for its other tests, and this one checks GL there as well.
+    let allowed = if cfg!(windows) { wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all()) } else { wgpu::Backends::all() };
     for (backends, compiler) in [(wgpu::Backends::DX12, wgpu::Dx12Compiler::Fxc), (wgpu::Backends::all(), wgpu::Dx12Compiler::default_dynamic_dxc())] {
         let required = cfg!(windows) && matches!(compiler, wgpu::Dx12Compiler::Fxc);
-        for backend in backends.iter() {
+        for backend in (backends & allowed).iter() {
             let instance = wgpu::Instance::new(describe(backend, compiler.clone()));
             // The Windows runners always have a WARP adapter on DX12, so a missing one there means
             // the check this test exists for silently did not run. Any other backend is a plain

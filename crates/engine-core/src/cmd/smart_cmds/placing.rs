@@ -40,11 +40,57 @@ pub(crate) fn set_placement(sm: &mut SmartObject, h: Homography) {
     sm.perspective = Some(n);
 }
 
-/// Composes `a` (document → document) onto the smart object's placement.
+/// Composes `a` (document → document) onto the smart object's placement. Smart filters that
+/// work in document coordinates follow the content (see [`move_filters`]).
 pub(crate) fn transform_placement(sm: &mut SmartObject, a: &Affine) {
     match sm.perspective {
         None => sm.transform = snap_affine(a.mul(&sm.transform)),
         Some(_) => set_placement(sm, affine_homography(a).mul(&placement(sm))),
+    }
+    move_filters(sm, &affine_homography(a));
+}
+
+/// Composes the projective map `h` (document → document; Distort, Perspective) onto the smart
+/// object's placement, its document-space smart filters following the content.
+pub(crate) fn transform_placement_projective(sm: &mut SmartObject, h: &Homography) {
+    set_placement(sm, h.mul(&placement(sm)));
+    move_filters(sm, h);
+}
+
+/// Maps the document-space geometry of the smart filters through `h`, the map that just moved
+/// the content: a Perspective Warp's planes (layout and warp quads alike). The filter runs on the
+/// placed content, so planes left behind would warp the moved content through the old planes,
+/// extrapolating it far past them (moving a mockup layer with Free Transform smeared it into
+/// streaks). Mapping both quads of every plane is exact for any projective `h`: the filter then
+/// equals `h ∘ filter ∘ h⁻¹`. Corners that don't map to finite points leave the filter as it was.
+pub(crate) fn move_filters(sm: &mut SmartObject, h: &Homography) {
+    if h.is_identity() {
+        return;
+    }
+    let map = |v: &mut Value| -> Option<()> {
+        let pt = v.as_array_mut()?;
+        let (x, y) = (pt.first()?.as_f64()?, pt.get(1)?.as_f64()?);
+        let (u, w) = h.apply(x, y);
+        if !(u.is_finite() && w.is_finite()) {
+            return None;
+        }
+        *v = json!([u, w]);
+        Some(())
+    };
+    for f in &mut sm.smart_filters {
+        if !matches!(f.command.as_str(), crate::distort_cmds::PERSPECTIVE | crate::distort_cmds::PERSPECTIVE_SMART) {
+            continue;
+        }
+        let Some(planes) = f.params.get("planes").and_then(Value::as_array) else { continue };
+        let mut moved = Value::Array(planes.clone());
+        let ok = moved.as_array_mut().is_some_and(|planes| {
+            planes
+                .iter_mut()
+                .all(|p| ["src", "dst"].iter().all(|k| p.get_mut(*k).and_then(Value::as_array_mut).is_some_and(|q| q.iter_mut().all(|c| map(c).is_some()))))
+        });
+        if ok {
+            f.params["planes"] = moved;
+        }
     }
 }
 

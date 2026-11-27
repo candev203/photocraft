@@ -170,6 +170,12 @@ pub fn commit_child(s: &mut Session, index: usize) -> Result<bool> {
     Ok(true)
 }
 
+/// The user chose not to save Edit Contents document `doc` (No / Don't Save when closing): it
+/// stops being linked to its parent, so closing it leaves the smart object as it was.
+pub fn discard_child(s: &mut Session, doc: DocId) {
+    s.smart_links.retain(|l| l.child != doc);
+}
+
 /// Called before a document closes: an edited Edit Contents document updates its parent.
 pub(crate) fn on_close(s: &mut Session, index: usize) {
     let Some(st) = s.docs.get(index) else { return };

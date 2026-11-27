@@ -563,11 +563,31 @@ pub enum ImportPreflight {
     Unbounded,
 }
 
+/// Whether `bytes`, detected as `format`, go to the PDF importer: a PDF, or a PDF-based
+/// Illustrator file. Every `.ai` Illustrator 9 and later saves with PDF compatibility is a PDF
+/// whose `AIPrivateData` holds the editing copy, and detection names those Illustrator rather
+/// than PDF, so they fell through to the raster decoder ("unrecognized image format").
+fn takes_pdf_importer(format: Option<photocraft_formats::Format>, bytes: &[u8]) -> bool {
+    match format {
+        Some(photocraft_formats::Format::Pdf) => true,
+        Some(photocraft_formats::Format::Illustrator) => bytes.starts_with(b"%PDF-"),
+        _ => false,
+    }
+}
+
+/// Why a PostScript-based Illustrator file doesn't open: there is no PostScript interpreter, and
+/// the raster decoder's "unrecognized image format" says nothing about what to do instead.
+const POSTSCRIPT_ILLUSTRATOR: &str = "this Illustrator file is PostScript (an Illustrator EPS, or an .ai saved without PDF compatibility or by Illustrator 8 or earlier), which PhotoCraft can't read; save it from Illustrator as an .ai with PDF compatibility on, or as a PDF, and open that";
+
 /// Which [`ImportPreflight`] applies to importing `name` and `bytes`.
 ///
 /// The order matches [`import_stages`]; keep the two in step.
 pub fn import_preflight(name: &str, bytes: &[u8]) -> ImportPreflight {
-    match photocraft_formats::detect(name, bytes) {
+    let format = photocraft_formats::detect(name, bytes);
+    if takes_pdf_importer(format, bytes) {
+        return ImportPreflight::Unbounded;
+    }
+    match format {
         Some(photocraft_formats::Format::Psd) => ImportPreflight::Psd,
         Some(photocraft_formats::Format::Tiff) => ImportPreflight::Tiff,
         Some(
@@ -1054,8 +1074,12 @@ fn import_stages(
         }
         // PDF (craft-pdf, pure Rust). `.ai` files that start with `%PDF-` are PDFs and take this
         // importer too; a recognized raster signature wins over a misleading `.pdf` suffix.
-        if photocraft_formats::detect(name, bytes) == Some(photocraft_formats::Format::Pdf) {
+        let format = photocraft_formats::detect(name, bytes);
+        if takes_pdf_importer(format, bytes) {
             return pdf_import::import(name, bytes, opts, ctl);
+        }
+        if format == Some(photocraft_formats::Format::Illustrator) {
+            return Err(IoError::Unsupported(POSTSCRIPT_ILLUSTRATOR.into()));
         }
         route(name, bytes)
     };
@@ -1680,22 +1704,27 @@ mod tests {
         assert_eq!(crate::route("drawing.svg", pdf), crate::Route::Flat);
     }
 
-    /// `.ai` files that start with `%PDF-` are PDFs: both preflight and dispatch send them to the
-    /// PDF importer rather than the flat decoder.
-    #[test]
-    fn an_ai_with_pdf_content_takes_the_pdf_importer() {
+    /// A one-page PDF with a blue square. With `illustrator`, its page carries Illustrator's
+    /// editing copy (`PieceInfo` › `Illustrator` › `Private` › `AIPrivateData1`), as every `.ai`
+    /// Illustrator saves with PDF compatibility does.
+    fn one_page_pdf(illustrator: bool) -> Vec<u8> {
         use lopdf::{Document as PdfDocument, Object, Stream, dictionary};
         let mut pdf = PdfDocument::with_version("1.5");
         let pages_id = pdf.new_object_id();
         let content = b"0 0 1 rg 10 10 20 20 re f";
         let content_id = pdf.add_object(Stream::new(dictionary! {}, content.to_vec()));
-        let page_id = pdf.add_object(dictionary! {
+        let mut page = dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
             "MediaBox" => Object::Array(vec![Object::Real(0.0), Object::Real(0.0), Object::Real(100.0), Object::Real(100.0)]),
             "Contents" => content_id,
             "Resources" => dictionary! {},
-        });
+        };
+        if illustrator {
+            let private_id = pdf.add_object(Stream::new(dictionary! {}, b"%AI24_ZStandard_Data".to_vec()));
+            page.set("PieceInfo", dictionary! { "Illustrator" => dictionary! { "Private" => dictionary! { "AIPrivateData1" => private_id } } });
+        }
+        let page_id = pdf.add_object(page);
         pdf.objects.insert(
             pages_id,
             Object::Dictionary(dictionary! {
@@ -1708,9 +1737,40 @@ mod tests {
         pdf.trailer.set("Root", catalog);
         let mut bytes = Vec::new();
         pdf.save_to(&mut bytes).expect("writing the .ai fixture");
+        bytes
+    }
+
+    /// `.ai` files that start with `%PDF-` are PDFs: both preflight and dispatch send them to the
+    /// PDF importer rather than the flat decoder.
+    #[test]
+    fn an_ai_with_pdf_content_takes_the_pdf_importer() {
+        let bytes = one_page_pdf(false);
         assert!(crate::pdf_import::is_pdf(&bytes));
         assert_eq!(import_preflight("illustration.ai", &bytes), ImportPreflight::Unbounded);
         let result = import("illustration.ai", &bytes).expect("an .ai starting with %PDF- takes the PDF importer");
         assert_eq!(result.document.artboards().len(), 1);
+    }
+
+    /// An `.ai` Illustrator saved with PDF compatibility (its editing copy in `AIPrivateData`)
+    /// is detected as Illustrator, not PDF, and fell through to the raster decoder: "codec:
+    /// unrecognized image format". It opens through the PDF importer like any PDF.
+    #[test]
+    fn an_illustrator_file_with_pdf_compatibility_opens_as_a_pdf() {
+        let bytes = one_page_pdf(true);
+        assert_eq!(photocraft_formats::detect("84865-OHD9RN-13.ai", &bytes), Some(photocraft_formats::Format::Illustrator));
+        assert_eq!(import_preflight("84865-OHD9RN-13.ai", &bytes), ImportPreflight::Unbounded);
+        let result = import("84865-OHD9RN-13.ai", &bytes).expect("a PDF-based Illustrator file takes the PDF importer");
+        assert_eq!(result.document.artboards().len(), 1);
+    }
+
+    /// A PostScript-based Illustrator file can't be read (no PostScript interpreter): the error
+    /// says so and what to do, not that the raster decoder didn't recognize it.
+    #[test]
+    fn a_postscript_illustrator_file_says_why_it_does_not_open() {
+        let bytes = b"%!PS-Adobe-3.0\n%%Creator: Adobe Illustrator(R) 8.0\n%%BoundingBox: 0 0 100 100\n%AI5_FileFormat 3\n%%EndComments\n";
+        assert_eq!(photocraft_formats::detect("legacy.ai", bytes), Some(photocraft_formats::Format::Illustrator));
+        let Err(e) = import("legacy.ai", bytes) else { panic!("a PostScript Illustrator file opened") };
+        let msg = e.to_string();
+        assert!(msg.contains("PDF compatibility") && !msg.contains("unrecognized image format"), "{msg}");
     }
 }

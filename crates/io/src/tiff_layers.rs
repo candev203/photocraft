@@ -32,6 +32,13 @@ pub fn would_write_layers(doc: &Document) -> bool {
     !(single_layer(doc).is_some() && doc.layers.first().is_some_and(|l| l.locks.transparency))
 }
 
+/// `true` when a TIFF saved with its layers keeps the whole of `doc`: a document a flat TIFF
+/// already represents, or one in a colour mode a layered TIFF can hold. Otherwise
+/// [`export_layered`] flattens it, so File › Save must not write it over its own file.
+pub fn holds(doc: &Document) -> bool {
+    !would_write_layers(doc) || layered_mode(doc)
+}
+
 /// Documents a layered TIFF can hold: the TIFF composite must be in the document's model so
 /// that the layer channels inside the tag match it (Lab TIFFs are not decoded or encoded by
 /// `photocraft-codecs`), and there must be layers to keep (a Multichannel document has none:
@@ -1046,6 +1053,8 @@ mod tests {
         // A .psd save switches to PSB on the encoded size, which is small here: it stays PSD.
         let psd = export(&doc, "x.psd", &ExportOptions::default()).unwrap();
         assert_eq!(psd.bytes.get(4..6), Some(&[0u8, 1][..]), "PSD saves switch on the encoded size");
+        let psb = export(&doc, "x.psd", &ExportOptions { force_psb: true, ..Default::default() }).unwrap();
+        assert_eq!(psb.bytes.get(4..6), Some(&[0u8, 2][..]), "forcing PSB writes PSB");
     }
 
     #[test]
@@ -1054,6 +1063,23 @@ mod tests {
         let r = export(&doc, "x.tif", &ExportOptions { tiff_layers: true, force_psb: true, ..Default::default() }).unwrap();
         let (_, layers) = photocraft_codecs::tiff_photoshop_tags(&r.bytes);
         assert!(layers.unwrap().starts_with(craft_psd::tiff::SIGNATURE_PSB));
+    }
+
+    /// Photoshop ignores the layer data of a TIFF whose `LMsk` block is empty and opens only the
+    /// composite, as one locked Background: a layered TIFF carries Photoshop's default global mask.
+    #[test]
+    fn layered_tiff_writes_a_global_layer_mask() {
+        let mut doc = Document::new("two", photocraft_geom::Size::new(8, 8), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+        for name in ["a", "b"] {
+            doc.layers.push(Layer::new(name, LayerContent::Raster(Surface::new(doc.pixel_format()))));
+        }
+        let r = export(&doc, "x.tif", &ExportOptions { tiff_layers: true, ..Default::default() }).unwrap();
+        let (_, layers) = photocraft_codecs::tiff_photoshop_tags(&r.bytes);
+        let (isd, _) = craft_psd::tiff::ImageSourceData::from_bytes(layers.unwrap()).unwrap();
+        let mask = isd.global_layer_mask.unwrap();
+        assert_eq!(mask, craft_psd::GlobalLayerMask::photoshop_default());
+        assert_eq!((mask.opacity(), mask.kind()), (Some(50), Some(128)));
+        assert_eq!(crate::import("x.tif", &r.bytes).unwrap().document.layers.len(), 2);
     }
 
     /// The adaptive budget, not only the caller's pixel limit, decides a layered TIFF: a known

@@ -27,7 +27,6 @@
 //! - While a job runs on a document, commands that would edit that document are disabled with a
 //!   message naming the job (queries and document-independent commands still run).
 
-use crate::color_cmds::ColorExt;
 use std::any::Any;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -518,6 +517,8 @@ struct Running {
     automation: bool,
     pre_selected: Option<Vec<LayerId>>,
     before: crate::actions_record::Before,
+    /// Expand New Effects for the layers the job gives effects or Smart Filters, once applied.
+    new_effects: Option<crate::fx_view_cmds::NewEffects>,
     doc: Option<DocId>,
     /// The document as the job saw it: applying fails if it was edited meanwhile.
     snapshot: Option<Weak<Document>>,
@@ -625,6 +626,8 @@ pub struct Jobs {
     draining: Vec<Draining>,
     /// The context inline job work runs under (see [`Session::set_inline_job_ctx`]).
     inline: Option<JobCtx>,
+    /// The document the job [`run_on`] is starting edits without locking it.
+    unlocked: Option<DocId>,
     /// No worker threads: [`StepWork`] jobs are stepped by [`Session::poll_jobs`], everything else
     /// runs inline. On for wasm; see [`Session::set_cooperative_jobs`].
     cooperative: bool,
@@ -647,6 +650,7 @@ impl Default for Jobs {
             #[cfg(not(target_arch = "wasm32"))]
             draining: Vec::new(),
             inline: None,
+            unlocked: None,
             cooperative: cfg!(target_arch = "wasm32"),
             step_budget: STEP_BUDGET,
         }
@@ -853,7 +857,8 @@ fn new_job<T: Send + 'static>(
     let (doc, snapshot, layers) = match (lock_document, s.active()) {
         (true, Some(st)) => (Some(st.doc.id), Some(Arc::downgrade(&st.doc)), Some(LayerSelection::of(st))),
         (true, None) => return Err(EngineError::NoDocument),
-        (false, _) => (None, None, None),
+        // `run_on`: applies to that document, which stays editable (no snapshot to compare).
+        (false, _) => (s.jobs.unlocked.take(), None, None),
     };
     let erased: Apply = Box::new(move |s, any| {
         let _authorization = AuthorizationScope::enter(authorization);
@@ -873,6 +878,7 @@ fn new_job<T: Send + 'static>(
         automation: false,
         pre_selected: None,
         before: crate::actions_record::Before::capture(s),
+        new_effects: None,
         doc,
         snapshot,
         ctx: JobCtx::new(),
@@ -887,6 +893,34 @@ fn new_job<T: Send + 'static>(
         #[cfg(not(target_arch = "wasm32"))]
         handle: None,
     })
+}
+
+/// [`run`] for a job that edits document `doc` without locking it (Generative Fill): the document
+/// stays editable while the job runs, so several can run on it at once, and `apply` runs on it
+/// wherever the person is, failing only if it was closed. `apply` must cope with whatever was done
+/// to the document meanwhile.
+pub fn run_on<T: Send + 'static>(
+    s: &mut Session,
+    label: &str,
+    doc: DocId,
+    work: impl FnOnce(&JobCtx) -> Result<T> + Send + 'static,
+    apply: impl FnOnce(&mut Session, T) -> Result<Value> + Send + 'static,
+) -> Result<Value> {
+    let i = s.docs.iter().position(|st| st.doc.id == doc).ok_or_else(|| EngineError::Other(format!("`{label}`: the document was closed")))?;
+    if !s.spawning() {
+        // Inline, it runs on that document too.
+        let prev = s.active;
+        s.active = Some(i);
+        let r = run(s, label, false, work, apply);
+        if s.active == Some(i) {
+            s.active = prev.filter(|p| *p < s.docs.len()).or(s.active);
+        }
+        return r;
+    }
+    s.jobs.unlocked = Some(doc);
+    let r = run(s, label, false, work, apply);
+    s.jobs.unlocked = None;
+    r
 }
 
 /// A document edit whose body is the job: like [`Session::edit`] (one undo step named `label`),
@@ -1049,7 +1083,7 @@ pub struct PendingPsdPreflight {
 impl Session {
     /// A recording mode change must not reclassify an in-flight stroke from this take.
     pub(crate) fn tool_stroke_job_running(&self) -> bool {
-        self.jobs.running.iter().any(|job| job.started_in_take == Some(self.recording.take) && crate::actions_record::tool_stroke(&job.command))
+        self.jobs.running.iter().any(|job| job.started_in_take == Some(self.actions.take) && crate::actions_record::tool_stroke(&job.command))
     }
 
     /// Run the heavy part of inline (not background) job commands under `ctx`, so another thread
@@ -1058,6 +1092,12 @@ impl Session {
     /// default, a context nothing can cancel.
     pub fn set_inline_job_ctx(&mut self, ctx: Option<JobCtx>) {
         self.jobs.inline = ctx;
+    }
+
+    /// Will a [`run`] made now spawn a background job (the command was started with
+    /// [`Session::start`], natively), rather than run inline?
+    pub(crate) fn spawning(&self) -> bool {
+        self.jobs.spawn && !cfg!(target_arch = "wasm32")
     }
 
     /// Run a command, in the background when it supports it (see [`jobs`](crate::jobs)). Errors
@@ -1202,7 +1242,7 @@ impl Session {
 
     /// Open a file in the background: read (for a path) and decode on a worker, with progress
     /// (per layer for PSD/PSB) and cancellation, then add the document like
-    /// [`ColorExt::open_document`](crate::color_cmds::ColorExt::open_document) (Color Settings policies apply). `name` names the document.
+    /// [`Session::open_document`] (Color Settings policies apply). `name` names the document.
     /// The job's result is `{document, docId, name, warnings, color}`; on wasm it runs inline.
     /// `document` is the tab index at apply time; resolve `docId` before handling a delayed
     /// completion, since earlier handlers may have moved or closed tabs. When
@@ -1387,7 +1427,7 @@ impl Session {
                     crate::file_cmds::raw_defaults(s, &r.warnings, &mut r.document);
                     let raw = r.warnings.iter().any(|w| w.contains(photocraft_io::raw::DEVELOPED_NOTE));
                     let damaged = confirm_damage && damaged;
-                    let question = s.color().open_question(&r.document).filter(|_| !raw);
+                    let question = s.color.open_question(&r.document).filter(|_| !raw);
                     if damaged || question.is_some() {
                         let held = s.hold_open(r.document, r.source_read_only);
                         return Ok(json!({"held": held, "name": name_a, "warnings": r.warnings, "color": question, "damaged": damaged}));
@@ -1670,7 +1710,8 @@ impl Session {
 
     /// The running job that locks document `doc`, if any.
     pub fn job_on(&self, doc: DocId) -> Option<JobInfo> {
-        self.jobs.running.iter().find(|r| r.doc == Some(doc)).map(Running::info)
+        // A `run_on` job (no snapshot) edits it without locking it.
+        self.jobs.running.iter().find(|r| r.doc == Some(doc) && r.snapshot.is_some()).map(Running::info)
     }
 
     /// The running job that locks the active document, if any.
@@ -1775,38 +1816,23 @@ impl Session {
         }
         // Pixel commands follow the Channels panel target unless the caller names one.
         let run_params = self.admit(id, spec, &params)?;
-        // This UI-only disclosure preference applies to both `execute` and `start`:
-        // desktop UI normally calls `start`, even for synchronous Layer Style commands.
-        // The layer the command will change, named as the command accepts it (id or name), else the
-        // active one. `layer.layerStyle.clear` needs no case: it leaves no effects, so nothing expands.
-        // Transfer Effects changes its destination (`to`), not the layer it takes the effects from.
-        let new_fx_target = if id.starts_with("layer.layerStyle.") {
-            let target = if id == "layer.layerStyle.transferEffects" {
-                crate::commands::layer_param(self, &json!({"layer": params.get("to").cloned().unwrap_or(Value::Null)}))
-            } else {
-                crate::commands::layer_param(self, &params)
-            }
-            .ok();
-            self.active().and_then(|st| {
-                let target = target?;
-                (st.doc.layer(target)?.effects.items.is_empty()).then_some((st.doc.id, target))
-            })
-        } else {
-            None
-        };
-        let expand_new_fx = crate::commands::layer_panel_option(self, "expandNewEffects", true);
+        // This UI-only disclosure preference applies to both `execute` and `start`: desktop UI
+        // normally calls `start`, even for synchronous Layer Style commands, and a filter that
+        // adds a Smart Filter runs as a job. It follows whichever layers gain effects or Smart
+        // Filters, so a layer named by id or name, or Transfer Effects' destination, is covered.
+        let new_effects = crate::fx_view_cmds::NewEffects::capture(self);
         self.coalesce_request = params.get("coalesce").and_then(Value::as_str).map(str::to_string);
         self.color_restrict = crate::channel_cmds::color_restriction(self, id, &run_params);
         self.filter_mask_layer = crate::channel_cmds::filter_mask_layer(self, id, &run_params);
         self.jobs.spawn = background;
         // Commands this one runs on its own behalf journal after this mark (#3067).
         let nested_from = self.journal.len();
-        let pre_selected = if self.recording.target.is_some() { self.active().map(|st| st.selected_layers().to_vec()) } else { None };
+        let pre_selected = if self.actions.recording.is_some() { self.active().map(|st| st.selected_layers().to_vec()) } else { None };
         let mut record_before = crate::actions_record::Before::capture(self);
         // A replayable command is recorded as one step, so recording pauses while it runs: an
         // action it plays (a script step) must not flush the steps it ran so far into the action
         // being recorded, nor move the recording mark past the entries it is about to replace.
-        let recording = if spec.journal && crate::actions_record::replayable(id) { self.recording.target.take() } else { None };
+        let recording = if spec.journal && crate::actions_record::replayable(id) { self.actions.recording.take() } else { None };
         let before = self.active().map(|st| (st.doc.clone(), st.revision));
         let docs_before: Vec<_> = self.docs.iter().map(|st| st.doc.id).collect();
         // Last-resort guard (AGENTS.md, Never crash): a command that panics anyway fails with an
@@ -1816,8 +1842,8 @@ impl Session {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, &run_params)))
             .unwrap_or_else(|_| Err(EngineError::Other(format!("`{id}` failed with an internal error (logged); the document is unchanged"))));
         self.live_commit = None;
-        if self.recording.target.is_none() {
-            self.recording.target = recording;
+        if self.actions.recording.is_none() {
+            self.actions.recording = recording;
         }
         self.jobs.spawn = false;
         self.coalesce_request = None;
@@ -1832,7 +1858,6 @@ impl Session {
             && let Some((doc, revision)) = &before
         {
             self.note_command_damage(id, doc, *revision);
-            self.note_pixel_change(doc.id, *revision);
         }
         let mut params = params;
         if r.is_ok() {
@@ -1850,11 +1875,12 @@ impl Session {
                 job.command = id.to_string();
                 job.params = params;
                 job.journal = spec.journal;
-                job.started_in_take = self.recording.target.map(|_| self.recording.take);
-                job.recorded_by = job.started_in_take.filter(|_| self.recording.record_tools || !crate::actions_record::tool_stroke(id));
+                job.started_in_take = self.actions.recording.map(|_| self.actions.take);
+                job.recorded_by = job.started_in_take.filter(|_| self.actions.record_tools || !crate::actions_record::tool_stroke(id));
                 job.automation = automation;
                 job.pre_selected = pre_selected.clone();
                 job.before = std::mem::take(&mut record_before);
+                job.new_effects = new_effects;
                 let jid = job.id;
                 self.jobs.running.push(job);
                 Ok(Started::Job(jid))
@@ -1863,16 +1889,8 @@ impl Session {
                 if let Some((before, _)) = &before {
                     self.add_relayout_damage(before);
                 }
-                if let Some((doc_id, layer_id)) = new_fx_target
-                    && let Some(st) = self.active_mut()
-                    && st.doc.id == doc_id
-                    && st.doc.layer(layer_id).is_some_and(|l| !l.effects.items.is_empty())
-                {
-                    if expand_new_fx {
-                        st.fx_collapsed.retain(|id| *id != layer_id);
-                    } else if !st.fx_collapsed.contains(&layer_id) {
-                        st.fx_collapsed.push(layer_id);
-                    }
+                if let Some(n) = &new_effects {
+                    n.apply(self);
                 }
                 self.after_command(id, params, spec.journal, automation, Some(nested_from), pre_selected.as_deref(), &record_before);
                 Ok(Started::Done(v))
@@ -1915,17 +1933,6 @@ impl Session {
         }
         #[cfg(not(any(test, debug_assertions)))]
         let _ = id;
-    }
-
-    /// Counts the step that moved document `doc` past revision `from` in `DocState::pixel_revision` when its damage
-    /// is not empty (`None` is everything). A selection-only or view-only step reports empty damage and keeps it.
-    fn note_pixel_change(&mut self, doc: DocId, from: u64) {
-        if let Some(st) = self.docs.iter_mut().find(|st| st.doc.id == doc)
-            && st.revision > from
-            && st.last_damage != Some(photocraft_geom::Rect::EMPTY)
-        {
-            st.pixel_revision += 1;
-        }
     }
 
     /// Grows the damage a command reported for the pixels it changed by what effects laid out
@@ -1987,8 +1994,9 @@ impl Session {
             self.journal.truncate(from);
         }
         let typed = crate::actions_record::typed_layer(self, id, &params);
-        let params = if self.recording.target.is_none() { params } else { hooks.recorded(self, id, params, pre_selected) };
+        let params = if self.actions.recording.is_none() { params } else { hooks.recorded(self, id, params, pre_selected) };
         let params = crate::actions_record::recorded_params(self, id, params);
+        let params = crate::genai_cmds::journaled(id, params);
         let params = crate::actions_record::portable(self, id, params, before);
         // A step a control client runs while the user records keeps automation's gate.
         for recorded in &hooks.step_recorded {
@@ -2057,11 +2065,12 @@ impl Session {
             automation,
             pre_selected,
             before,
+            new_effects,
             ..
         } = job;
         // A recording started after the job (#7289) keeps what it has so far, and the job's step
         // goes into the journal past its start, so that recording doesn't get it.
-        let foreign = self.recording.target.is_some() && *recorded_by != Some(self.recording.take);
+        let foreign = self.actions.recording.is_some() && *recorded_by != Some(self.actions.take);
         if foreign {
             for flush in &crate::registry::hooks().flush_recording {
                 flush(self)?;
@@ -2076,7 +2085,7 @@ impl Session {
             Some(d) => {
                 let i =
                     self.documents().iter().position(|st| st.doc.id == *d).ok_or_else(|| EngineError::Other(format!("`{label}`: the document was closed")))?;
-                let unchanged = snapshot.as_ref().is_some_and(|w| self.documents().get(i).is_some_and(|st| Weak::ptr_eq(w, &Arc::downgrade(&st.doc))));
+                let unchanged = snapshot.as_ref().is_none_or(|w| self.documents().get(i).is_some_and(|st| Weak::ptr_eq(w, &Arc::downgrade(&st.doc))));
                 if !unchanged {
                     return Err(EngineError::Other(format!("`{label}`: the document changed while it ran; the result was discarded")));
                 }
@@ -2105,15 +2114,14 @@ impl Session {
         // Apply-time hooks can dispatch commands too. Keep the same single-step recording
         // contract as synchronous dispatch without truncating work done while the worker ran.
         let nested_from = self.journal.len();
-        let recording = if *journal && crate::actions_record::replayable(command) { self.recording.target.take() } else { None };
-        let applied_from = target.and_then(|i| self.docs.get(i)).map(|st| (st.doc.id, st.revision));
+        let recording = if *journal && crate::actions_record::replayable(command) { self.actions.recording.take() } else { None };
         let r = match apply {
             Some(f) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, payload)))
                 .unwrap_or_else(|_| Err(EngineError::Other(format!("`{label}` failed with an internal error (logged); the document is unchanged")))),
             None => Err(EngineError::Other("internal error: job applied twice".into())),
         };
-        if self.recording.target.is_none() {
-            self.recording.target = recording;
+        if self.actions.recording.is_none() {
+            self.actions.recording = recording;
         }
         self.coalesce_request = None;
         self.color_restrict = None;
@@ -2122,14 +2130,14 @@ impl Session {
         // Restoring the viewed document first would attribute Fade and slice updates
         // to that document instead, when the user switched tabs mid-job.
         if r.is_ok() {
-            if let Some((doc_id, from)) = applied_from {
-                self.note_pixel_change(doc_id, from);
-            }
             // The step is automation's when the job's own request was gated, not the caller
             // polling it now, and only for the recording that owns it: a foreign recording does
             // not get the step.
+            if let Some(n) = new_effects {
+                n.apply(self);
+            }
             self.after_command(command, params.clone(), *journal, *automation && !foreign, Some(nested_from), pre_selected.as_deref(), before);
-            if foreign && let Some((start, _)) = self.recording.target.as_mut() {
+            if foreign && let Some((start, _)) = self.actions.recording.as_mut() {
                 *start = self.journal.len();
             }
         }

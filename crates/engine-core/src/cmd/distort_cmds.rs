@@ -16,7 +16,7 @@ use photocraft_algo::liquify::{LiquifyField, LiquifyStroke, apply_liquify, auto_
 use photocraft_algo::perspective::{PerspectiveMap, Plane, Straighten, straighten};
 use photocraft_algo::puppet::{PuppetDensity, PuppetMesh, PuppetMode, PuppetPin, PuppetWarp, puppet_warp, puppet_warp_with_mask, warp_with_mesh};
 use photocraft_algo::transform::Interp;
-use photocraft_algo::warp::{warp_mesh_gray, warp_mesh_surface};
+use photocraft_algo::warp::{warp_mesh_gray, warp_mesh_surface, warp_mesh_surface_layered};
 use photocraft_color::PixelFormat;
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, Locks, SmartFilter};
 use photocraft_geom::Rect;
@@ -225,7 +225,8 @@ pub fn perspective_surface(surf: &Surface, planes: &[Plane], interp: Interp) -> 
         return surf.clone();
     }
     let Some(m) = PerspectiveMap::new(planes) else { return surf.clone() };
-    warp_mesh_surface(surf, b, &|x, y| m.map(x, y), interp)
+    // Content inside the planes stays over content extended outside them (Photoshop).
+    warp_mesh_surface_layered(surf, b, &|x, y| m.map(x, y), &|x, y| m.covers(x, y), interp)
 }
 
 /// Smart-filter hook: re-applies a stored Liquify / Puppet / Perspective Warp to a rendered

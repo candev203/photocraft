@@ -232,6 +232,52 @@ fn shader_float_literals_fit_f32() {
     assert!(bad.is_empty(), "float literals outside f32's finite range (line, literal): {bad:?}");
 }
 
+/// FXC (the D3D12 shader compiler a stock Windows uses) mis-analyses a function that returns
+/// from inside a `switch` case once the module is large enough: it rejects it with X3507 ("not
+/// all control paths return a value"), no compositor pipeline builds and every document
+/// redraws on the CPU (#8733). Cases assign; the function returns once after the switch.
+#[test]
+fn shader_switch_cases_do_not_return() {
+    fn returns(block: &[wgpu::naga::Statement]) -> bool {
+        use wgpu::naga::Statement as S;
+        block.iter().any(|s| match s {
+            S::Return { .. } => true,
+            S::If { accept, reject, .. } => returns(accept) || returns(reject),
+            S::Block(b) | S::Loop { body: b, .. } => returns(b),
+            S::Switch { cases, .. } => cases.iter().any(|c| returns(&c.body)),
+            _ => false,
+        })
+    }
+    fn risky(block: &[wgpu::naga::Statement], out: &mut Vec<String>) {
+        use wgpu::naga::Statement as S;
+        for s in block {
+            match s {
+                S::Switch { cases, .. } => {
+                    out.extend(cases.iter().filter(|c| returns(&c.body)).map(|c| format!("{:?}", c.value)));
+                }
+                S::If { accept, reject, .. } => {
+                    risky(accept, out);
+                    risky(reject, out);
+                }
+                S::Block(b) | S::Loop { body: b, .. } => risky(b, out),
+                _ => {}
+            }
+        }
+    }
+    let module = wgpu::naga::front::wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+    let mut bad = Vec::new();
+    // Entry points too: `fs_fxinit` is one, and FXC analyses it the same way.
+    let functions = module.functions.iter().map(|(_, f)| f).chain(module.entry_points.iter().map(|e| &e.function));
+    for f in functions {
+        let mut cases = Vec::new();
+        risky(&f.body, &mut cases);
+        if !cases.is_empty() {
+            bad.push(format!("{}: {cases:?}", f.name.clone().unwrap_or_default()));
+        }
+    }
+    assert!(bad.is_empty(), "switch cases that return: {bad:?}");
+}
+
 #[test]
 fn op_record_fits_the_uniform() {
     let p = plan::Pass::new(Kernel::FxPaint, 0);

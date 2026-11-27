@@ -1,21 +1,6 @@
 use super::*;
 use serde_json::json;
 
-/// Sets the pixels of `area` (the whole canvas when `None`) on the active layer to `hex`, through the
-/// document: the state `edit.fill` leaves, without the paint command core does not install.
-pub(crate) fn fill_active(s: &mut Session, area: Option<photocraft_geom::Rect>, hex: &str) {
-    let rgba = crate::cmd::parse_hex(hex).unwrap();
-    s.edit("setup", |doc, active| {
-        let area = area.unwrap_or_else(|| doc.bounds());
-        let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
-        let px = photocraft_raster::from_rgba(&surf.format(), rgba);
-        let data: Vec<f32> = (0..(area.width() * area.height()) as usize).flat_map(|_| px.iter().copied()).collect();
-        surf.write_region(area, &data);
-        Ok(())
-    })
-    .unwrap();
-}
-
 fn session_with_doc() -> Session {
     let mut s = crate::session();
     s.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
@@ -664,19 +649,18 @@ fn clipping_and_merge_and_flatten() {
 
 #[test]
 fn clipping_masks_apply_to_every_selected_layer() {
-    // #1248: with several layers selected, Create Clipping Mask clips all but the lowest (the
-    // base) and Release releases them all, each as one history step.
+    // #1248: with several layers selected, Create Clipping Mask clips every one of them to the
+    // layer below it, the lowest too, as Photoshop does (A, B, C: selecting B and C clips both
+    // to A), and Release releases them all, each as one history step.
     let mut s = session_with_doc();
     let ids: Vec<u64> = ["A", "B", "C"].iter().map(|n| s.execute("layer.new.layer", json!({"name": n})).unwrap()["layer"].as_u64().unwrap()).collect();
-    s.execute("layer.select", json!({"layer": ids[0]})).unwrap();
-    for id in &ids[1..] {
-        s.execute("layer.select", json!({"layer": id, "mode": "add"})).unwrap();
-    }
+    s.execute("layer.select", json!({"layer": ids[1]})).unwrap();
+    s.execute("layer.select", json!({"layer": ids[2], "mode": "add"})).unwrap();
     let clipped = |s: &Session| ids.iter().map(|id| s.active().unwrap().doc.layer(LayerId(*id)).unwrap().clipped).collect::<Vec<_>>();
     let steps = s.active().unwrap().history.past_len();
     let r = s.execute("layer.createClippingMask", json!({})).unwrap();
     assert_eq!(r["layers"], json!([ids[1], ids[2]]));
-    assert_eq!(clipped(&s), [false, true, true], "the lowest selected layer is the base");
+    assert_eq!(clipped(&s), [false, true, true], "the two selected layers clip to the layer below them");
     assert_eq!(s.active().unwrap().history.past_len(), steps + 1);
     s.execute("layer.releaseClippingMask", json!({})).unwrap();
     assert_eq!(clipped(&s), [false, false, false]);
@@ -686,6 +670,63 @@ fn clipping_masks_apply_to_every_selected_layer() {
     s.execute("layer.releaseClippingMask", json!({"layer": ids[2]})).unwrap();
     assert_eq!(clipped(&s), [false, true, false]);
     assert!(s.execute("layer.createClippingMask", json!({"layer": u64::MAX})).is_err());
+}
+
+/// A selected layer at the bottom of its list has nothing to clip to: the selected layers above
+/// it clip to it, and a selection with no layer below any of its layers is an error, not a no-op.
+#[test]
+fn clipping_a_selection_at_the_bottom_of_a_group_keeps_its_lowest_as_the_base() {
+    let mut s = session_with_doc();
+    s.execute("layer.new.group", json!({"name": "G"})).unwrap();
+    let a = s.execute("layer.new.layer", json!({"name": "A"})).unwrap()["layer"].as_u64().unwrap();
+    let b = s.execute("layer.new.layer", json!({"name": "B"})).unwrap()["layer"].as_u64().unwrap();
+    let doc = &s.active().unwrap().doc;
+    assert_eq!(doc.path_of(LayerId(a)).unwrap().last(), Some(&0), "A is the bottom of G");
+    assert_eq!(crate::clipping_mask_targets(doc, &[LayerId(a), LayerId(b)]), [LayerId(b)]);
+    assert!(crate::clipping_mask_targets(doc, &[LayerId(a)]).is_empty());
+    s.execute("layer.select", json!({"layer": a})).unwrap();
+    s.execute("layer.select", json!({"layer": b, "mode": "add"})).unwrap();
+    assert_eq!(s.execute("layer.createClippingMask", json!({})).unwrap()["layers"], json!([b]));
+}
+
+/// Arrange moves every selected layer (Photoshop): ⌘⇧] / ⌘⇧[ stack them together at the front
+/// or back in their order, ⌘] / ⌘[ move each one slot without passing another selected layer,
+/// all in one history step. The Background stays put.
+#[test]
+fn arrange_moves_every_selected_layer() {
+    let mut s = session_with_doc();
+    for n in ["A", "B", "C", "D", "E"] {
+        s.execute("layer.new.layer", json!({"name": n})).unwrap();
+    }
+    let id = |s: &Session, n: &str| s.active().unwrap().doc.layers.iter().find(|l| l.name == n).unwrap().id.0;
+    let names = |s: &Session| s.active().unwrap().doc.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let select = |s: &mut Session, ns: &[&str]| {
+        let ids: Vec<u64> = ns.iter().map(|n| id(s, n)).collect();
+        s.execute("layer.select", json!({"layer": ids[0]})).unwrap();
+        for i in &ids[1..] {
+            s.execute("layer.select", json!({"layer": i, "mode": "add"})).unwrap();
+        }
+    };
+    select(&mut s, &["A", "C"]);
+    let steps = s.active().unwrap().history.past_len();
+    s.execute("layer.arrange.bringToFront", json!({})).unwrap();
+    assert_eq!(names(&s), ["Background", "B", "D", "E", "A", "C"]);
+    assert_eq!(s.active().unwrap().history.past_len(), steps + 1);
+    s.execute("layer.arrange.sendToBack", json!({})).unwrap();
+    assert_eq!(names(&s), ["Background", "A", "C", "B", "D", "E"]);
+    // Already at the back: nothing can move.
+    assert!(s.execute("layer.arrange.sendBackward", json!({})).is_err());
+    s.execute("layer.arrange.bringForward", json!({})).unwrap();
+    assert_eq!(names(&s), ["Background", "B", "A", "C", "D", "E"]);
+    // The top one is blocked at the front; the other stops against it.
+    select(&mut s, &["D", "E"]);
+    assert!(s.execute("layer.arrange.bringForward", json!({})).is_err());
+    // With the Background in the selection the others still move.
+    select(&mut s, &["Background", "A"]);
+    s.execute("layer.arrange.bringToFront", json!({})).unwrap();
+    assert_eq!(names(&s), ["Background", "B", "C", "D", "E", "A"]);
+    select(&mut s, &["Background"]);
+    assert!(s.execute("layer.arrange.bringToFront", json!({})).is_err());
 }
 
 #[test]

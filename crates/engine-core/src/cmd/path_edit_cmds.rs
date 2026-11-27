@@ -108,19 +108,23 @@ fn edit_path(s: &mut Session, cmd: &str, p: &Value, label: &str, f: impl FnOnce(
     Ok(json!({ "name": name, "path": path }))
 }
 
-fn move_anchors(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "path.moveAnchors";
-    let anchors: Vec<[usize; 2]> = p
-        .get("anchors")
+/// The `anchors` param: a non-empty list of `[subpath, knot]` pairs.
+fn anchor_list(cmd: &str, p: &Value) -> Result<Vec<[usize; 2]>> {
+    p.get("anchors")
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
-        .ok_or_else(|| bad(CMD, "`anchors` must list [subpath, knot] pairs"))?
+        .ok_or_else(|| bad(cmd, "`anchors` must list [subpath, knot] pairs"))?
         .iter()
         .map(|a| {
             let n = |i: usize| a.get(i).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok());
-            n(0).zip(n(1)).map(|(s, k)| [s, k]).ok_or_else(|| bad(CMD, "each anchor is [subpath, knot]"))
+            n(0).zip(n(1)).map(|(s, k)| [s, k]).ok_or_else(|| bad(cmd, "each anchor is [subpath, knot]"))
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+fn move_anchors(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "path.moveAnchors";
+    let anchors = anchor_list(CMD, p)?;
     let d = offset(CMD, p)?;
     let duplicate = match p.get("duplicate") {
         None | Some(Value::Null) => false,
@@ -239,6 +243,12 @@ fn delete_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "path.deleteAnchors";
+    let anchors = anchor_list(CMD, p)?;
+    edit_path(s, CMD, p, "Delete Anchor Points", |path| edit::delete_anchors(path, &anchors))
+}
+
 /// ⌫ / Delete on a segment selected with Direct Selection: the segment goes, its anchors stay.
 /// Photoshop names the step Delete Anchor Point (#13203).
 fn delete_segment(s: &mut Session, p: &Value) -> Result<Value> {
@@ -354,6 +364,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Anchor Point",
             r#""subpath":i,"knot":j,"segments":bool=false (its neighbours are joined, keeping their handles; segments = ⌫/Delete on a selected anchor: its two segments go too, so a closed subpath opens there and an open one splits; a subpath's last anchor removes the subpath; the path's only anchor empties a saved path and is refused elsewhere) (the result also has subpathRemoved:bool)"#.into(),
             delete_anchor,
+        ),
+        spec(
+            "path.deleteAnchors",
+            "Delete Anchor Points",
+            r#""anchors":[[subpath,knot],…] (Delete with Direct Selection: the anchors go with the segments touching them, so a closed subpath opens and an open one splits; a fully selected subpath goes; refused when no anchor would be left)"#.into(),
+            delete_anchors,
         ),
         spec(
             "path.deleteSegment",
@@ -864,6 +880,12 @@ mod tests {
             ("path.deleteAnchor", json!({"subpath": 0, "knot": -1})),
             ("path.deleteAnchor", json!({"subpath": 0})),
             ("path.deleteAnchor", json!({"name": "layer", "subpath": 0, "knot": 0})),
+            ("path.deleteAnchors", json!({"anchors": []})),
+            ("path.deleteAnchors", json!({"anchors": [[0, 4]]})),
+            ("path.deleteAnchors", json!({"anchors": [[0]]})),
+            ("path.deleteAnchors", json!({"anchors": "all"})),
+            ("path.deleteAnchors", json!({"anchors": [[0, 0], [0, 1], [0, 2], [0, 3]]})),
+            ("path.deleteAnchors", json!({"name": "layer", "anchors": [[0, 0]]})),
         ] {
             assert!(s.execute(id, p.clone()).is_err(), "{id} {p}");
         }
@@ -908,6 +930,25 @@ mod tests {
         assert_eq!(s.active().unwrap().history.entries().len(), steps + 1);
         assert_eq!(s.active().unwrap().history.undo_label(), Some("Drag Path"));
         assert!(s.undo());
+        assert_eq!(work(&s), before);
+    }
+
+    /// Delete with Direct Selection: the selected anchor goes with its segments, so the closed
+    /// square opens into a path round the other three corners, in one undoable step.
+    #[test]
+    fn deleting_selected_anchors_opens_the_path_in_one_step() {
+        let mut s = session();
+        s.execute("path.set", json!({"path": square()})).unwrap();
+        let before = work(&s);
+        let steps = s.active().unwrap().history.entries().len();
+        s.execute("path.deleteAnchors", json!({"anchors": [[0, 1]]})).unwrap();
+        let p = work(&s);
+        assert_eq!(p.subpaths.len(), 1);
+        assert!(!p.subpaths[0].closed);
+        let anchors: Vec<[f64; 2]> = p.subpaths[0].knots.iter().map(|k| [k.anchor.x, k.anchor.y]).collect();
+        assert_eq!(anchors, [[60.0, 60.0], [10.0, 60.0], [10.0, 10.0]]);
+        assert_eq!(s.active().unwrap().history.entries().len(), steps + 1);
+        s.undo();
         assert_eq!(work(&s), before);
     }
 

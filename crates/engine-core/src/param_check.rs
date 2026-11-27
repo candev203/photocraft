@@ -8,12 +8,76 @@
 //!
 //! A doc with a top-level `…` is open-ended and is not checked, and neither is a doc the schema
 //! can't read (`param_schema::tests` lists those, so the list only shrinks).
+//!
+//! build/full checks only the commands in [`STRICT`]: its own commands and UI pass keys the docs
+//! don't name yet (a multi-layer warp's `layers`, Generative Fill's `fills`, a dialog's `ui`
+//! state), and a refused key there breaks a feature instead of catching a typo. A command joins
+//! [`STRICT`] once its doc names every key build/full passes it.
 
 use serde_json::Value;
 
 use crate::commands::CommandSpec;
 use crate::param_schema::{self, UNIVERSAL};
 use crate::{EngineError, Result};
+
+/// The commands whose unknown keys are refused on build/full (see the module docs).
+const STRICT: &[&str] = &[
+    "brush.mixer.clean",
+    "edit.deleteAndFillSelection",
+    "image.imageRotation.180",
+    "image.imageRotation.90ccw",
+    "image.imageRotation.90cw",
+    "image.imageRotation.flipCanvasHorizontal",
+    "image.imageRotation.flipCanvasVertical",
+    "layer.hideLayers",
+    "layer.selectTop",
+    "layer.showLayers",
+    "paint.gradient",
+    "tools.decreaseBrushHardness",
+];
+
+/// The filters build/full validated field by field before the schema took over: they keep refusing
+/// unknown keys.
+const STRICT_FILTERS: &[&str] = &[
+    "filter.blur.average",
+    "filter.blur.blur",
+    "filter.blur.blurMore",
+    "filter.blur.boxBlur",
+    "filter.blur.gaussianBlur",
+    "filter.blur.motionBlur",
+    "filter.blur.radialBlur",
+    "filter.blur.shapeBlur",
+    "filter.blur.smartBlur",
+    "filter.blur.surfaceBlur",
+    "filter.distort.pinch",
+    "filter.distort.polarCoordinates",
+    "filter.distort.ripple",
+    "filter.distort.spherize",
+    "filter.distort.twirl",
+    "filter.distort.wave",
+    "filter.noise.addNoise",
+    "filter.noise.despeckle",
+    "filter.noise.dustAndScratches",
+    "filter.noise.median",
+    "filter.noise.reduceNoise",
+    "filter.other.highPass",
+    "filter.other.maximum",
+    "filter.other.minimum",
+    "filter.other.offset",
+    "filter.pixelate.mosaic",
+    "filter.sharpen.sharpen",
+    "filter.sharpen.sharpenEdges",
+    "filter.sharpen.sharpenMore",
+    "filter.sharpen.smartSharpen",
+    "filter.sharpen.unsharpMask",
+    "filter.stylize.emboss",
+    "filter.stylize.findEdges",
+    "filter.stylize.solarize",
+];
+
+fn strict(id: &str) -> bool {
+    STRICT.contains(&id) || STRICT_FILTERS.contains(&id)
+}
 
 /// Commands whose doc does not yet name every key they read (the engine's own tests pass
 /// them more): not checked until their doc is completed. The list may only shrink.
@@ -125,7 +189,7 @@ const INCOMPLETE: &[&str] = &[
 pub(crate) fn check(spec: &CommandSpec, params: &Value) -> Result<()> {
     let Some(map) = params.as_object() else { return Ok(()) };
     let Some(schema) = param_schema::of(spec) else { return Ok(()) };
-    if schema.open() || INCOMPLETE.contains(&spec.id) {
+    if !strict(spec.id) || schema.open() || INCOMPLETE.contains(&spec.id) {
         return Ok(());
     }
     for key in map.keys() {
@@ -178,14 +242,15 @@ mod tests {
     }
 
     #[test]
-    fn every_command_with_a_closed_doc_rejects_an_unknown_key() {
+    fn every_strict_command_rejects_an_unknown_key() {
         // #7596: an undocumented key used to run the command on its defaults and report success.
         crate::install().unwrap();
         let mut checked = 0;
+        let mut seen = std::collections::HashSet::new();
         for spec in crate::commands::command_specs() {
             let Some(schema) = param_schema::of(spec) else { continue };
             let typo = json!({"zzTypo": 1});
-            if schema.open() || INCOMPLETE.contains(&spec.id) {
+            if !strict(spec.id) || schema.open() || INCOMPLETE.contains(&spec.id) {
                 assert!(check(spec, &typo).is_ok(), "{}", spec.id);
                 continue;
             }
@@ -200,8 +265,10 @@ mod tests {
                 }
             }
             checked += 1;
+            seen.insert(spec.id);
         }
-        assert!(checked > 850, "{checked}");
+        let missing: Vec<_> = STRICT.iter().chain(STRICT_FILTERS).filter(|id| !seen.contains(*id)).collect();
+        assert_eq!(checked, STRICT.len() + STRICT_FILTERS.len(), "every strict command has a closed doc: {missing:?}");
     }
 
     #[test]

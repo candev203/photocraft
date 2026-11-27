@@ -21,8 +21,8 @@ pub struct PlacedSpec<'a> {
 
 /// Where the frame corners land (top-left, top-right, bottom-right, bottom-left), as x, y pairs.
 /// The frame is [`crate::blocks::placed_frame`] of `warp`, the warp the block stores, for an
-/// affine placement (the inverse of `parse_smart`), [`crate::blocks::perspective_frame`] of it
-/// for a projective one (as `parse_smart_perspective` reads it).
+/// affine placement (the inverse of `parse_smart`) and a projective one (as
+/// `parse_smart_perspective` reads it) alike.
 fn quad_points(s: &PlacedSpec<'_>, warp: Option<&Warp>) -> [f64; 8] {
     let (w, h) = s.size;
     let [a, b, c, d, e, f] = s.transform.m;
@@ -30,7 +30,7 @@ fn quad_points(s: &PlacedSpec<'_>, warp: Option<&Warp>) -> [f64; 8] {
         Some(p) => photocraft_algo::transform::Homography(*p).apply(x, y),
         None => (a * x + c * y + e, b * x + d * y + f),
     };
-    let [x0, y0, x1, y1] = if s.perspective.is_some() { crate::blocks::perspective_frame(warp, w, h) } else { crate::blocks::placed_frame(warp, w, h) };
+    let [x0, y0, x1, y1] = crate::blocks::placed_frame(warp, w, h);
     let mut out = [0.0; 8];
     for (i, (x, y)) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].into_iter().enumerate() {
         (out[2 * i], out[2 * i + 1]) = map(x, y);
@@ -176,6 +176,12 @@ pub fn sold_bytes(template: Option<&Descriptor>, s: &PlacedSpec<'_>, warnings: &
     let stored = sold_warp(s.warp, warnings);
     let warp = warp_desc(stored, s.size, warnings);
     let split = stored.zip(split_mesh(stored));
+    // Smart filters laid out for this placement say so (Perspective Warp's `PuX`/`PuY`).
+    let filter_fx = s.filter_fx.clone().map(|mut fx| {
+        let p = quad_points(s, stored);
+        super::perspective_warp::anchor_to_placement(&mut fx, [[p[0], p[1]], [p[2], p[3]], [p[4], p[5]], [p[6], p[7]]]);
+        fx
+    });
     let d = match template {
         Some(t) => {
             let mut d = t.clone();
@@ -201,8 +207,8 @@ pub fn sold_bytes(template: Option<&Descriptor>, s: &PlacedSpec<'_>, warnings: &
                     None => d.items.retain(|(k, _)| !k.is("quiltWarp")),
                 }
             }
-            match &s.filter_fx {
-                Some(fx) => set(&mut d, "filterFX", Value::Descriptor(fx.clone())),
+            match filter_fx {
+                Some(fx) => set(&mut d, "filterFX", Value::Descriptor(fx)),
                 None => d.items.retain(|(k, _)| !k.is("filterFX")),
             }
             d
@@ -228,8 +234,8 @@ pub fn sold_bytes(template: Option<&Descriptor>, s: &PlacedSpec<'_>, warnings: &
                 .with("warp", warp)
                 .with("Sz  ", Value::Descriptor(Descriptor::new("Pnt ").with("Wdth", Value::Double(s.size.0)).with("Hght", Value::Double(s.size.1))))
                 .with("Rslt", unit(b"#Rsl", s.dpi));
-            if let Some(fx) = &s.filter_fx {
-                d = d.with("filterFX", Value::Descriptor(fx.clone()));
+            if let Some(fx) = filter_fx {
+                d = d.with("filterFX", Value::Descriptor(fx));
             }
             d.with("comp", Value::Integer(-1))
                 .with("compInfo", Value::Descriptor(Descriptor::new("null").with("compID", Value::Integer(-1)).with("originalCompID", Value::Integer(-1))))

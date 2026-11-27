@@ -196,22 +196,39 @@ impl Tile {
     /// pixel `dp` (one pixel of the tile's format), or `None` when every pixel equals it (or `dp`
     /// is empty).
     pub fn content_bounds(&self, dp: &[u8]) -> Option<(u16, u16, u16, u16)> {
+        self.content_bounds_alpha(dp, None)
+    }
+    /// [`Tile::content_bounds`], where with `alpha` (the byte width of the alpha sample, the last
+    /// of each pixel, when `dp` is transparent) a fully transparent pixel is no content whatever
+    /// colour it keeps: the Eraser, a layer mask applied or a PNG leave colour under alpha 0, and
+    /// those pixels show nothing (Photoshop trims and frames them away).
+    pub fn content_bounds_alpha(&self, dp: &[u8], alpha: Option<usize>) -> Option<(u16, u16, u16, u16)> {
         let bpp = dp.len();
         if bpp == 0 {
             return None;
         }
+        let alpha = alpha.filter(|a| (1..=bpp).contains(a) && dp.get(bpp - a..).is_some_and(|d| d.iter().all(|b| *b == 0)));
         let ts = TILE_SIZE as usize;
         // A row of `dp`, compared block by block: an untouched row (most rows of a soft brush
         // stroke's tiles) costs a few slice compares instead of one per pixel. A pixel differs
         // where any of its bytes does, so the first and last differing bytes give the first and
         // last differing pixels.
         let blank = dp.repeat(ts);
+        let shows = |px: &[u8]| alpha.is_none_or(|a| px.get(bpp - a..).is_some_and(|s| s.iter().any(|b| *b != 0)));
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
         for (y, row) in self.bytes().chunks_exact(ts * bpp).enumerate() {
             let Some(first) = first_difference(row, &blank) else { continue };
             let Some(last) = last_difference(row, &blank) else { continue };
-            x0 = x0.min(first / bpp);
-            x1 = x1.max(last / bpp + 1);
+            let (mut first, mut last) = (first / bpp, last / bpp);
+            if alpha.is_some() {
+                // Of the differing span, only the pixels that show anything.
+                let px = |i: usize| row.get(i * bpp..(i + 1) * bpp).unwrap_or(&[]);
+                let Some(f) = (first..=last).find(|i| shows(px(*i))) else { continue };
+                let Some(l) = (f..=last).rev().find(|i| shows(px(*i))) else { continue };
+                (first, last) = (f, l);
+            }
+            x0 = x0.min(first);
+            x1 = x1.max(last + 1);
             y0 = y0.min(y);
             y1 = y + 1;
         }
@@ -848,8 +865,27 @@ impl Surface {
         self.tiles.keys().fold(Rect::EMPTY, |r, c| r.union(&c.rect()))
     }
 
+    /// The byte width of the alpha sample (the last of each pixel), or `None` without alpha: what
+    /// [`Tile::content_bounds_alpha`] takes to leave fully transparent pixels out of what shows.
+    pub fn alpha_bytes(&self) -> Option<usize> {
+        self.format.alpha.then(|| self.format.bytes_per_pixel() / self.format.channels().max(1))
+    }
+
     /// Exact bounds of pixels that differ from the default pixel.
     pub fn content_bounds(&self) -> Rect {
+        self.bounds_with(None)
+    }
+
+    /// Bounds of the pixels that show: [`Surface::content_bounds`] less the fully transparent
+    /// pixels of a transparent surface, whatever colour they keep (the Eraser, an applied layer
+    /// mask or a PNG leave colour under alpha 0). What a layer looks like it covers, as the
+    /// Layers panel frames it; processing that must reach every stored byte keeps
+    /// [`Surface::content_bounds`].
+    pub fn visible_bounds(&self) -> Rect {
+        self.bounds_with(self.alpha_bytes())
+    }
+
+    fn bounds_with(&self, alpha: Option<usize>) -> Rect {
         if self.tiles.is_empty() {
             return Rect::EMPTY;
         }
@@ -868,7 +904,7 @@ impl Surface {
             if !out.is_empty() && out.contains_rect(&origin) {
                 continue;
             }
-            if let Some((x0, y0, x1, y1)) = t.content_bounds(&self.default_pixel) {
+            if let Some((x0, y0, x1, y1)) = t.content_bounds_alpha(&self.default_pixel, alpha) {
                 out = out.union(&Rect::new(x0.into(), y0.into(), x1.into(), y1.into()).translate(origin.x0, origin.y0));
             }
         }

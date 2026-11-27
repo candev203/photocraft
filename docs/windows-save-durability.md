@@ -23,6 +23,12 @@ Windows references:
 - [Filesystem-specific behavior](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/4e3695bd-7574-4f24-a223-b4679c065b63): the directory-structure guarantee applies to NTFS.
 - [ReplaceFileW flags](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew)
 
+Only NTFS gives the directory-structure guarantee. Network shares (SMB, `\\server\share`) and
+FAT volumes refuse a directory flush with `ERROR_INVALID_FUNCTION` (1) or `ERROR_NOT_SUPPORTED`
+(50). That is the file system lacking the flush, not a failed one, so `RealFs::sync_dir` counts it
+as done (`dir_synced`, the same rule as Unix's `EINVAL`/`ENOTSUP`); otherwise every save to a share
+would report a failure. The temporary file's own flush still runs and still fails the save.
+
 A publication-flush error occurs after replacement. It preserves the underlying error kind
 and says that the new data was written but may not survive a crash. It does not claim the
 old file is unchanged, attempt an unsafe rollback, or return success. Existing callers then

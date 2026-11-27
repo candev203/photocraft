@@ -142,6 +142,9 @@ mod pipelines;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod readback;
 mod setup;
+pub use pipelines::PIPELINES_WARMING;
+#[cfg(not(target_arch = "wasm32"))]
+pub use setup::Warmup;
 pub use setup::{BuildFailure, BuildFailureKind};
 mod textures;
 

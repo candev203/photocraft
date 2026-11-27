@@ -3,7 +3,7 @@
 //! reads); a set is a saved copy of them, `Preferences::shortcut_sets` keyed by name, and
 //! `Preferences::shortcut_set` names the one in use ("" for the defaults). The bindings differ
 //! from their set after an edit until it is saved ("modified", as Photoshop marks the set).
-//! A set saves to and loads from a `.kys` file (craft-keymap's writer and parser, through [`crate::keymap_defs`]), and
+//! A set saves to and loads from a `.kys` file (`crate::kys::write` / the import), and
 //! [`summarize`] writes the HTML table of Photoshop's Summarize button.
 //!
 //! `edit.keyboardShortcuts` takes the set parameters: `useSet` (load a set's bindings, before
@@ -12,9 +12,10 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::prefs::{Preferences, normalize_shortcut};
+use crate::prefs::{Preferences, alternate_keys, normalize_shortcut};
 
 /// The built-in set's name: the default bindings.
 pub const DEFAULTS_NAME: &str = "PhotoCraft Defaults";
@@ -23,7 +24,62 @@ pub const MAX_SETS: usize = 64;
 /// Longest set name, in characters.
 pub const MAX_NAME: usize = 64;
 
-pub use crate::prefs::ShortcutSet;
+/// A saved set: the overrides of the default bindings, in the shape the preferences keep them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShortcutSet {
+    /// Command id → main key; "" removes the default key.
+    pub shortcuts: BTreeMap<String, String>,
+    /// Command id → further keys, replacing the defaults.
+    pub alternate_shortcuts: BTreeMap<String, Vec<String>>,
+}
+
+impl ShortcutSet {
+    /// A set of these bindings, without the actions' function keys (they belong to the
+    /// actions, as in an `.atn` file, not to a set).
+    pub fn from_bindings(shortcuts: &BTreeMap<String, String>, alternates: &BTreeMap<String, Vec<String>>) -> Self {
+        let shortcuts = shortcuts.iter().filter(|(id, _)| !is_action_key(id)).map(|(id, k)| (id.clone(), k.clone())).collect();
+        let alternate_shortcuts = alternates.iter().filter(|(id, _)| !is_action_key(id)).map(|(id, k)| (id.clone(), k.clone())).collect();
+        Self { shortcuts, alternate_shortcuts }
+    }
+
+    /// The bindings `p` uses now, without the actions' function keys.
+    pub fn of(p: &Preferences) -> Self {
+        Self::from_bindings(&p.shortcuts, &p.alternate_shortcuts)
+    }
+
+    /// Put this set's bindings in place of `shortcuts` / `alternates`, keeping the actions'
+    /// function keys: switching sets with `useSet` and in the Keyboard Shortcuts dialog.
+    pub fn apply(&self, shortcuts: &mut BTreeMap<String, String>, alternates: &mut BTreeMap<String, Vec<String>>) {
+        shortcuts.retain(|id, _| is_action_key(id));
+        shortcuts.extend(self.shortcuts.iter().filter(|(id, _)| !is_action_key(id)).map(|(id, k)| (id.clone(), k.clone())));
+        alternates.retain(|id, _| is_action_key(id));
+        alternates.extend(self.alternate_shortcuts.iter().filter(|(id, _)| !is_action_key(id)).map(|(id, k)| (id.clone(), k.clone())));
+    }
+
+    /// Use this set's bindings in `p`, keeping the actions' function keys.
+    pub fn load_into(&self, p: &mut Preferences) {
+        self.apply(&mut p.shortcuts, &mut p.alternate_shortcuts);
+    }
+
+    /// Check every key (a set from a call or a hand-edited file must not hold garbage).
+    fn validate(&self) -> Result<(), String> {
+        for (id, k) in &self.shortcuts {
+            if !k.is_empty() && normalize_shortcut(k).is_none() {
+                return Err(format!("`{k}` for `{id}` is not a valid shortcut (e.g. Cmd+Shift+N, F7)"));
+            }
+        }
+        for (id, keys) in &self.alternate_shortcuts {
+            alternate_keys(&json!(keys)).map_err(|e| format!("`{id}`: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// An action's function key (`actions.play:<name>`): kept by the action, not by a set.
+fn is_action_key(id: &str) -> bool {
+    crate::actions_cmds::is_action_key(id)
+}
 
 /// A set name as given, trimmed; an error for an empty, overlong or reserved name.
 pub fn set_name(name: &str) -> Result<String, String> {

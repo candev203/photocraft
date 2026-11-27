@@ -2,11 +2,52 @@
 //! shared disclosure triangle). View state ([`crate::DocState::fx_collapsed`]): no history step, and a
 //! clean document stays clean.
 
-use photocraft_doc::{Layer, LayerContent, LayerId};
+use photocraft_doc::{DocId, Document, Layer, LayerContent, LayerId};
 use serde_json::{Value, json};
 
 use crate::commands::CommandSpec;
 use crate::{EngineError, Result, Session};
+
+/// Expand New Effects (Layers panel options) for one command: which layers of the active document
+/// already had effects or Smart Filters when it started. A layer that has some by the time the
+/// command is done, and had none before, starts with its list shown or hidden as the option says;
+/// a layer that already had some keeps its disclosure.
+pub(crate) struct NewEffects {
+    doc: DocId,
+    had: Vec<LayerId>,
+}
+
+impl NewEffects {
+    /// What the active document has now, before a command runs.
+    pub(crate) fn capture(s: &Session) -> Option<Self> {
+        let st = s.active()?;
+        Some(Self { doc: st.doc.id, had: with_children(&st.doc) })
+    }
+
+    /// After the command: give the layers that gained effects or Smart Filters the disclosure
+    /// Expand New Effects asks for. View state only, so the document stays as it is. The option
+    /// is off unless set (as `LayersPanelOptions::defaults` in the UI has it): new lists start
+    /// collapsed, and the disclosure triangle opens them.
+    pub(crate) fn apply(&self, s: &mut Session) {
+        let expand = crate::commands::layer_panel_option(s, "expandNewEffects", false);
+        let Some(st) = s.docs.iter_mut().find(|st| st.doc.id == self.doc) else { return };
+        let gained: Vec<LayerId> = with_children(&st.doc).into_iter().filter(|id| !self.had.contains(id)).collect();
+        // Touch the state only when the disclosure changes, so its revision moves only then.
+        if expand {
+            if st.fx_collapsed.iter().any(|id| gained.contains(id)) {
+                st.fx_collapsed.retain(|id| !gained.contains(id));
+            }
+        } else if gained.iter().any(|id| !st.fx_collapsed.contains(id)) {
+            let add: Vec<LayerId> = gained.into_iter().filter(|id| !st.fx_collapsed.contains(id)).collect();
+            st.fx_collapsed.extend(add);
+        }
+    }
+}
+
+/// The layers of `doc` with an effects or Smart Filters list to disclose.
+pub(crate) fn with_children(doc: &Document) -> Vec<LayerId> {
+    doc.walk().iter().filter(|(_, _, l)| has_children(l)).map(|(_, _, l)| l.id).collect()
+}
 
 const ID: &str = "layer.setEffectsExpanded";
 
@@ -94,6 +135,8 @@ mod tests {
         let b = s.execute("layer.new.layer", json!({"name": "b"})).unwrap()["layer"].as_u64().unwrap();
         s.execute("edit.fill", json!({"contents": "color", "color": "#00ff00"})).unwrap();
         s.execute("layer.layerStyle.stroke", json!({})).unwrap();
+        assert!(!open(&s, a) && !open(&s, b), "new effects start collapsed unless Expand New Effects is on");
+        s.execute(ID, json!({"all": true, "expanded": true})).unwrap();
         (s, a, b)
     }
 
@@ -135,7 +178,7 @@ mod tests {
         let st = s.active_mut().unwrap();
         st.saved_revision = st.revision;
         let steps = s.active().unwrap().history.entries().len();
-        assert!(open(&s, a) && open(&s, b), "effects lists start open");
+        assert!(open(&s, a) && open(&s, b), "both lists opened by the fixture");
         assert_eq!(s.execute(ID, json!({"layer": a})).unwrap()["expanded"], false);
         assert!(!open(&s, a) && open(&s, b));
         assert_eq!(s.active().unwrap().history.entries().len(), steps, "no history step");
@@ -167,5 +210,30 @@ mod tests {
         assert!(empty.execute(ID, json!({})).is_err());
         empty.execute("file.new", json!({"width": 8, "height": 8})).unwrap();
         assert!(empty.execute(ID, json!({"all": true})).is_err(), "no effects: disabled");
+    }
+
+    /// An opened document's effects and Smart Filters lists start collapsed, as new ones do,
+    /// unless Expand New Effects is on; a layer without any has nothing to collapse.
+    #[test]
+    fn an_opened_documents_lists_start_collapsed_unless_expand_new_effects_is_on() {
+        let (mut s, a, b) = session();
+        s.execute("layer.select", json!({"layer": a})).unwrap();
+        s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+        s.execute("image.adjustments.invert", json!({})).unwrap();
+        let smart = s.active().unwrap().active_layer.unwrap();
+        let plain = s.execute("layer.new.layer", json!({"name": "plain"})).unwrap()["layer"].as_u64().unwrap();
+        let doc = s.active().unwrap().doc.as_ref().clone();
+        for expand in [false, true] {
+            let mut opened = crate::session();
+            opened.prefs.edit(|p| {
+                p.dialogs.insert("ui.layersPanelOptions".into(), json!({"expandNewEffects": expand}));
+            });
+            opened.add_document(doc.clone(), None);
+            let collapsed = &opened.active().unwrap().fx_collapsed;
+            for id in [smart.0, b] {
+                assert_eq!(collapsed.contains(&LayerId(id)), !expand, "expand {expand}: layer {id}");
+            }
+            assert!(!collapsed.contains(&LayerId(plain)), "expand {expand}: no list to collapse");
+        }
     }
 }

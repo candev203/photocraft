@@ -10,6 +10,9 @@ use super::{blend_options, from_hex, get_desc, int, rgbc, set, to_hex};
 
 pub(super) const CLASS: &str = "Adobe Camera Raw Filter";
 pub(super) const COMMAND: &str = "filter.cameraRaw";
+/// The filterID a new Camera Raw filter is written with (Camera Raw 18.4). Photoshop numbers
+/// plug-in filters per release (18.7 writes 2861), so a filter is recognised by its `Fltr` class
+/// and a template keeps the id it was read with.
 const FILTER_ID: i32 = 2783;
 const TEMPLATE_KEY: &str = "__cameraRawPsd";
 const MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
@@ -181,9 +184,7 @@ fn descriptor_params(d: &Descriptor) -> Option<J> {
 }
 
 pub(super) fn import_params(item: &Descriptor) -> Option<J> {
-    if int(item, "filterID") != Some(FILTER_ID) {
-        return None;
-    }
+    int(item, "filterID")?;
     let mut params = descriptor_params(get_desc(item, "Fltr")?)?;
     let mut template = item.clone();
     let neutral = SmartFilter { command: String::new(), params: J::Null, blend: photocraft_color::BlendMode::Normal, opacity: 1.0, visible: true };
@@ -260,7 +261,7 @@ pub(super) fn export_item(params: &J) -> Result<Descriptor, String> {
         }
         let bytes = from_hex(raw).ok_or("Camera Raw PSD template is not valid hex")?;
         let item = Descriptor::from_bytes(&bytes).map_err(|e| format!("bad Camera Raw PSD template: {e}"))?;
-        if !item.class_id.is("filterFX") || int(&item, "filterID") != Some(FILTER_ID) || get_desc(&item, "Fltr").and_then(descriptor_params).is_none() {
+        if !item.class_id.is("filterFX") || int(&item, "filterID").is_none() || get_desc(&item, "Fltr").and_then(descriptor_params).is_none() {
             return Err("Camera Raw PSD template is not a supported Camera Raw filter".into());
         }
         item

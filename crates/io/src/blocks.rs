@@ -709,7 +709,7 @@ pub(crate) fn quilt_knots(env: &Descriptor, key: &str, patches: usize) -> Option
 
 /// Text content and transform from a `TySh` block (best effort).
 pub fn parse_tysh(data: &[u8]) -> Option<(String, Affine)> {
-    craft_psd::text::envelope::parse_tysh_text_prefix(data).map(|(text, m)| (text, Affine { m }))
+    craft_psd_tysh::text::envelope::parse_tysh_text_prefix(data).map(|(text, m)| (text, Affine { m }))
 }
 
 /// Parses a version-16 descriptor at the start of `data` (trailing bytes allowed).
@@ -732,16 +732,6 @@ pub(crate) fn placed_frame(warp: Option<&photocraft_geom::warp::Warp>, w: f64, h
     let b = m.points.iter().fold([inf, inf, -inf, -inf], |b, [x, y]| [b[0].min(*x), b[1].min(*y), b[2].max(*x), b[3].max(*y)]);
     let ok = b.iter().all(|v| v.is_finite()) && b[2] - b[0] > 1e-9 && b[3] - b[1] > 1e-9;
     if ok { b } else { rect }
-}
-
-/// The source-space box a projective (Distort / Perspective) placement maps onto its corners: a
-/// cylinder's control-point box, as for an affine placement (#4112), else the source rect. A
-/// custom warp keeps the source rect here: there is no Photoshop reference for that combination.
-pub(crate) fn perspective_frame(warp: Option<&photocraft_geom::warp::Warp>, w: f64, h: f64) -> [f64; 4] {
-    match warp {
-        Some(wp) if wp.style == photocraft_geom::warp::WarpStyle::Cylinder => placed_frame(warp, w, h),
-        _ => [0.0, 0.0, w, h],
-    }
 }
 
 /// Smart object identifier and transform from `SoLd`/`SoLE` (best effort). A `PlLd` block
@@ -781,17 +771,17 @@ pub fn corners_affine(p: &[f64; 8], frame: [f64; 4]) -> Option<Affine> {
 
 /// The transform and (Distort/Perspective) projective placement of a `PlLd` record's corners `p`
 /// for a source of `size` warped by `warp`: the inverse of [`crate::smart_map::plld_bytes`]'s
-/// quad. As for `SoLd`'s `Trnf` (#3677), affine corners frame a custom warp's or a cylinder's
-/// control-point box (which may spill past the source), else the source rect; projective corners
-/// frame [`perspective_frame`], as `parse_smart_perspective` reads them. `PlLd` stores no source
+/// quad. As for `SoLd`'s `Trnf` (#3677), the corners, affine or projective, frame a custom
+/// warp's or a cylinder's control-point box (which may spill past the source), else the source
+/// rect ([`placed_frame`], as `parse_smart_perspective` reads them). `PlLd` stores no source
 /// size: without the source file (`None`) the layer is taken as placed at 100 %, the edge lengths
 /// being its size (a custom warp's box needs no size); position and rotation stay right, only
 /// Replace Contents and re-renders depend on the scale. Import and export (which keeps an unedited
 /// record verbatim) both place a `PlLd` layer with this.
 pub fn plld_transform(p: &[f64; 8], size: Option<(f64, f64)>, warp: Option<&photocraft_geom::warp::Warp>) -> (Affine, Option<[f64; 9]>) {
     let (w, h) = size.unwrap_or_else(|| ((p[2] - p[0]).hypot(p[3] - p[1]), (p[6] - p[0]).hypot(p[7] - p[1])));
-    let perspective = corners_perspective_in([[p[0], p[1]], [p[2], p[3]], [p[4], p[5]], [p[6], p[7]]], perspective_frame(warp, w, h));
-    let frame = if perspective.is_some() { perspective_frame(warp, w, h) } else { placed_frame(warp, w, h) };
+    let frame = placed_frame(warp, w, h);
+    let perspective = corners_perspective_in([[p[0], p[1]], [p[2], p[3]], [p[4], p[5]], [p[6], p[7]]], frame);
     (corners_affine(p, frame).unwrap_or(Affine::IDENTITY), perspective)
 }
 
@@ -868,7 +858,7 @@ pub fn parse_smart_perspective(key: &[u8; 4], data: &[u8]) -> Option<[f64; 9]> {
     let q = quad("nonAffineTransform").or_else(|| quad("Trnf"))?;
     // The warp `parse_placed_warp` reads: a split warp's `quiltWarp` comes first.
     let warp = get_desc(&d, "quiltWarp").or_else(|| get_desc(&d, "warp")).and_then(warp_of).flatten();
-    corners_perspective_in(q, perspective_frame(warp.as_ref(), w, h))
+    corners_perspective_in(q, placed_frame(warp.as_ref(), w, h))
 }
 
 /// The projective placement of a `w` × `h` source onto corners `q` that aren't a parallelogram;
@@ -878,7 +868,7 @@ pub fn corners_perspective(q: [[f64; 2]; 4], (w, h): (f64, f64)) -> Option<[f64;
 }
 
 /// [`corners_perspective`] for the source-space box `frame` (left, top, right, bottom; see
-/// [`perspective_frame`]).
+/// [`placed_frame`]).
 pub(crate) fn corners_perspective_in(q: [[f64; 2]; 4], frame: [f64; 4]) -> Option<[f64; 9]> {
     // A parallelogram (top-left + bottom-right = top-right + bottom-left) is affine.
     let tol = 1e-6 * (1.0 + q.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs())));
@@ -887,6 +877,25 @@ pub(crate) fn corners_perspective_in(q: [[f64; 2]; 4], frame: [f64; 4]) -> Optio
         return None;
     }
     photocraft_algo::transform::Homography::rect_to_quad(frame, q).map(|m| m.0)
+}
+
+/// The placed corners (`Trnf`) of a smart object block (`SoLd`, `SoLE` or `PlLd`), as [x0, y0, x1, y1, x2, y2, x3, y3].
+pub fn parse_smart_placed_corners(data: &[u8]) -> Option<[f64; 8]> {
+    if let Some((_, p)) = parse_plld(data) {
+        return Some(p);
+    }
+    let d = data.get(8..).and_then(parse_prefix_versioned)?;
+    let Some(Value::List(pts)) = d.get("Trnf") else { return None };
+    let p: Vec<f64> = pts.iter().filter_map(|v| num(Some(v))).collect();
+    <[f64; 8]>::try_from(p).ok().filter(|p| p.iter().all(|v| v.is_finite()))
+}
+
+/// The source size (`Sz  `) stored in a smart object block (`SoLd` or `SoLE`), as (width, height).
+pub fn parse_smart_source_size(data: &[u8]) -> Option<(f64, f64)> {
+    let d = data.get(8..).and_then(parse_prefix_versioned)?;
+    let sz = get_desc(&d, "Sz  ")?;
+    let (w, h) = (num(sz.get("Wdth"))?, num(sz.get("Hght"))?);
+    (w > 0.0 && h > 0.0).then_some((w, h))
 }
 
 /// `masterFXSwitch` from an `lfx2` block (defaults to `true`).

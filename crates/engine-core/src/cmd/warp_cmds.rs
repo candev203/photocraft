@@ -10,7 +10,7 @@
 
 use photocraft_algo::transform::{Homography, Interp};
 use photocraft_algo::warp::{Fold, warp_mesh_gray_with, warp_mesh_surface_with};
-use photocraft_doc::{Document, Layer, LayerContent, LayerId, Locks, Rect};
+use photocraft_doc::{Document, Layer, LayerContent, LayerId, Locks, Rect, SmartObject};
 use photocraft_geom::warp::{BezierMesh, Warp, WarpStyle};
 use photocraft_raster::{Interrupt, Surface};
 use serde_json::{Value, json};
@@ -49,14 +49,183 @@ fn hom_apply(h: &Homography, p: [f64; 2]) -> [f64; 2] {
 /// over the same frame.
 pub fn warp_bounds(doc: &Document, layer: &Layer) -> Rect {
     if let LayerContent::Smart(sm) = &layer.content
-        && let Some(w) = &sm.warp
+        && let Some(b) = stored_warp_box(sm)
     {
-        let t = crate::smart_cmds::placement(sm);
-        let c = [[w.bounds[0], w.bounds[1]], [w.bounds[2], w.bounds[1]], [w.bounds[2], w.bounds[3]], [w.bounds[0], w.bounds[3]]].map(|p| hom_apply(&t, p));
-        let b = c.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
         return Rect::new(b[0].round() as i32, b[1].round() as i32, b[2].round() as i32, b[3].round() as i32);
     }
     crate::transform_cmds::transform_bounds(doc, layer)
+}
+
+/// The bounding box of `points`; `None` unless it is finite and has an area.
+fn bbox(points: impl IntoIterator<Item = [f64; 2]>) -> Option<[f64; 4]> {
+    let b = points.into_iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    (b.iter().all(|v| v.is_finite()) && b[2] > b[0] && b[3] > b[1]).then_some(b)
+}
+
+fn box_corners(b: [f64; 4]) -> [[f64; 2]; 4] {
+    [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
+}
+
+/// Whether `h` only scales (by positive factors) and moves: it takes a box onto a box.
+fn scales_and_moves(h: &Homography) -> bool {
+    let m = h.0;
+    m[8] != 0.0 && m[1] == 0.0 && m[3] == 0.0 && m[6] == 0.0 && m[7] == 0.0 && m[0] / m[8] > 0.0 && m[4] / m[8] > 0.0
+}
+
+/// The document box Warp mode shows a smart object's stored warp over: the source's warp box
+/// (`warp.bounds`), unwarped, is shown stretched onto it ([`unwarped_for_edit`]) and the
+/// document-space mesh warps it once. Under a placement that only scales and moves it is where
+/// the warp box lands. Under any other (rotated, skewed, flipped, in perspective) the warp box
+/// lands on no box, and its image can lie far from the picture: a mockup's cylinder from a PSD
+/// reaches past its source box, and the placement frames the mesh, not the source, so the
+/// source box landed off the canvas and the design showed squeezed into a corner of the glass.
+/// The box is then the document-space mesh's bounds, where the warped picture is.
+pub fn stored_warp_box(sm: &SmartObject) -> Option<[f64; 4]> {
+    let w = sm.warp.as_ref()?;
+    let t = crate::smart_cmds::placement(sm);
+    let image = bbox(box_corners(w.bounds).map(|p| hom_apply(&t, p)));
+    if scales_and_moves(&t) {
+        return image;
+    }
+    doc_view_mesh(w, &t).and_then(|m| bbox(m.points)).or(image)
+}
+
+/// Whether `h` is affine (no perspective): it maps a Bezier mesh exactly by its control points.
+fn is_affine(h: &Homography) -> bool {
+    let m = h.0;
+    m[8] != 0.0 && m[6] == 0.0 && m[7] == 0.0
+}
+
+/// `points` all finite: a map that sends a point past the horizon gives infinities.
+fn finite(points: &[[f64; 2]]) -> bool {
+    points.iter().flatten().all(|v| v.is_finite())
+}
+
+/// The stored warp `w` (source space) as Warp mode shows it in the document under the placement
+/// `h`, with the same knots (the same anchors and handles to drag). An affine `h` maps the control
+/// points exactly. A perspective doesn't: mapping them put the picture up to 50 px off on a
+/// mockup's lampshade (wider at the near end, and the box grew), so the mesh is fitted through
+/// `h ∘ w` instead (a few px at most there). `None` when `h` sends part of it past the horizon.
+fn doc_view_mesh(w: &Warp, h: &Homography) -> Option<BezierMesh> {
+    let m = w.to_mesh(1, 1);
+    let mesh = if is_affine(h) {
+        m.map_points(|p| hom_apply(h, p))
+    } else {
+        let b = w.bounds;
+        let f = |s: f64, t: f64| {
+            let (x, y) = w.map(b[0] + s * (b[2] - b[0]), b[1] + t * (b[3] - b[1]));
+            hom_apply(h, [x, y])
+        };
+        BezierMesh::fit(&f, m.us, m.vs)
+    };
+    (mesh.is_valid() && finite(&mesh.points)).then_some(mesh)
+}
+
+/// The document-space warp `w`, edited in Warp mode over the box [`stored_warp_box`] (whose
+/// normalised coordinates are the stored warp's own, [`unwarped_for_edit`]), carried back into
+/// source space over `sb` through the placement's inverse `inv`, with `w`'s knots. Its control
+/// points mapped through `inv` are exact only for an affine placement ([`doc_view_mesh`]).
+fn stored_edit_in_source(w: &Warp, inv: &Homography, sb: [f64; 4]) -> Option<Warp> {
+    let m = w.to_mesh(1, 1);
+    let b = w.bounds;
+    let f = |s: f64, t: f64| {
+        let (x, y) = w.map(b[0] + s * (b[2] - b[0]), b[1] + t * (b[3] - b[1]));
+        hom_apply(inv, [x, y])
+    };
+    let mesh = BezierMesh::fit(&f, m.us, m.vs);
+    (mesh.is_valid() && finite(&mesh.points)).then(|| Warp::custom(mesh, sb))
+}
+
+/// Uniform knots, `n` patches over 0..1.
+fn uniform_knots(n: usize) -> Vec<f64> {
+    (0..=n).map(|i| i as f64 / n as f64).collect()
+}
+
+/// Largest error (document px) [`doc_warp_in_source`] leaves.
+const SOURCE_FIT_TOLERANCE: f64 = 0.5;
+
+/// The document-space warp `w` of a smart object placed by `h` (rotated, skewed or in perspective),
+/// stored in source space over the source's own box `sbox`: `h⁻¹ ∘ w ∘ h`, so the picture lands
+/// where Warp mode showed it. The source box, not the box `w`'s frame comes from through `h⁻¹`:
+/// the frame's corners lie off the picture, and through a perspective far off it, so the stored
+/// box grew (the frame was larger every time Warp opened) and the warp, spread over it, put the
+/// picture somewhere else than the preview (squeezed or stretched). Fitted on a uniform grid fine
+/// enough for [`SOURCE_FIT_TOLERANCE`]; `None` when part of it lands past the horizon.
+fn doc_warp_in_source(w: &Warp, h: &Homography, inv: &Homography, sbox: [f64; 4]) -> Option<Warp> {
+    let (sw, sh) = (sbox[2] - sbox[0], sbox[3] - sbox[1]);
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    // Only for a warp box around the whole picture (Warp mode's frame is its bounds): past the
+    // box `w` would be extrapolated. The corners of a convex image decide.
+    let b = w.bounds;
+    let inside = |p: [f64; 2]| p[0] >= b[0] - 1.0 && p[0] <= b[2] + 1.0 && p[1] >= b[1] - 1.0 && p[1] <= b[3] + 1.0;
+    if !box_corners(sbox).iter().all(|p| inside(hom_apply(h, *p))) {
+        return None;
+    }
+    let f = |s: f64, t: f64| {
+        let q = hom_apply(h, [sbox[0] + s * sw, sbox[1] + t * sh]);
+        let (x, y) = w.map(q[0], q[1]);
+        hom_apply(inv, [x, y])
+    };
+    let mut best = None;
+    for n in [1usize, 2, 3, 4, 6, 8] {
+        let mesh = BezierMesh::fit(&f, uniform_knots(n), uniform_knots(n));
+        if !(mesh.is_valid() && finite(&mesh.points)) {
+            return None;
+        }
+        // Checked between the points the fit went through, in document px.
+        let k = 6 * n;
+        let mut worst = 0.0f64;
+        for j in 0..=k {
+            for i in 0..=k {
+                let (s, t) = (i as f64 / k as f64, j as f64 / k as f64);
+                let (a, b) = (hom_apply(h, mesh.eval(s, t)), hom_apply(h, f(s, t)));
+                worst = worst.max((a[0] - b[0]).hypot(a[1] - b[1]));
+            }
+        }
+        if !worst.is_finite() {
+            return None;
+        }
+        best = Some(mesh);
+        if worst <= SOURCE_FIT_TOLERANCE {
+            break;
+        }
+    }
+    best.map(|m| Warp::custom(m, sbox))
+}
+
+/// The smart object `sm` without its stored warp, placed so its warp box (`warp.bounds`) covers
+/// [`stored_warp_box`] exactly: what Warp mode warps with the document-space mesh
+/// ([`smart_warp_doc_space`]) when it edits the stored warp. Rendering it through its own
+/// placement instead would show it in perspective (or turned) inside the box, and the mesh would
+/// distort it a second time. `None` without a stored warp or for a degenerate one.
+pub fn unwarped_for_edit(sm: &SmartObject) -> Option<SmartObject> {
+    let w = sm.warp.as_ref()?;
+    let d = stored_warp_box(sm)?;
+    let s = w.bounds;
+    let (sw, sh) = (s[2] - s[0], s[3] - s[1]);
+    if !(sw > 0.0 && sh > 0.0) {
+        return None;
+    }
+    let (kx, ky) = ((d[2] - d[0]) / sw, (d[3] - d[1]) / sh);
+    let stretch = Homography([kx, 0.0, d[0] - kx * s[0], 0.0, ky, d[1] - ky * s[1], 0.0, 0.0, 1.0]);
+    let mut flat = sm.clone();
+    flat.warp = None;
+    // Composed onto the placement, so smart filters in document space follow the content.
+    let to = stretch.mul(&crate::smart_cmds::placement(sm).inverse()?);
+    crate::smart_cmds::transform_placement_projective(&mut flat, &to);
+    Some(flat)
+}
+
+/// The stored warp's source box when `doc_box` is the box Warp mode shows it over
+/// ([`stored_warp_box`]): committing a warp over that box edits the stored warp, so its source
+/// box stays. Seen through the placement's inverse, a box that isn't the warp box's image would
+/// grow (rotated, in perspective), and the edited warp would move the picture.
+fn stored_source_box(sm: &SmartObject, doc_box: [f64; 4]) -> Option<[f64; 4]> {
+    let shown = stored_warp_box(sm)?;
+    let tol = 1e-6 * (1.0 + shown.iter().chain(&doc_box).fold(0.0f64, |a, v| a.max(v.abs())));
+    shown.iter().zip(&doc_box).all(|(a, b)| (a - b).abs() <= tol).then(|| sm.warp.as_ref().map(|w| w.bounds)).flatten()
 }
 
 /// A smart object's stored warp expressed in document space (for editing), if it has one. A
@@ -65,15 +234,18 @@ pub fn warp_bounds(doc: &Document, layer: &Layer) -> Rect {
 /// mesh, a custom warp, like every other stored warp.
 pub fn smart_warp_doc_space(layer: &Layer) -> Option<Warp> {
     let LayerContent::Smart(sm) = &layer.content else { return None };
+    smart_warp_doc_space_of(sm)
+}
+
+/// [`smart_warp_doc_space`] of the smart object `sm`.
+fn smart_warp_doc_space_of(sm: &SmartObject) -> Option<Warp> {
     let w = sm.warp.as_ref()?;
     let t = crate::smart_cmds::placement(sm);
-    let corners = [[w.bounds[0], w.bounds[1]], [w.bounds[2], w.bounds[1]], [w.bounds[2], w.bounds[3]], [w.bounds[0], w.bounds[3]]].map(|p| hom_apply(&t, p));
-    let b = corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+    let b = stored_warp_box(sm)?;
     if let Some(c) = cylinder_through(w, &t, b) {
         return Some(c);
     }
-    let mesh = w.to_mesh(1, 1).map_points(|p| hom_apply(&t, p));
-    Some(Warp::custom(mesh, b))
+    Some(Warp::custom(doc_view_mesh(w, &t)?, b))
 }
 
 /// Parses the warp params: a full `"warp"` object, or `"style"` (+ `"bend"`, `"hDistort"`,
@@ -208,6 +380,7 @@ fn warp_layer(
     rect: Rect,
     interp: Interp,
     frames: Option<&Frames>,
+    sources: &Frames,
     ctl: &Interrupt,
 ) -> Result<()> {
     let locks = l.locks.union(group);
@@ -224,7 +397,7 @@ fn warp_layer(
     match &mut l.content {
         LayerContent::Group(g) => {
             for c in g.children.iter_mut() {
-                warp_layer(None, locks, c, w, rect, interp, frames, ctl)?;
+                warp_layer(None, locks, c, w, rect, interp, frames, sources, ctl)?;
             }
         }
         LayerContent::Text(_) => return Err(EngineError::Other("Warp needs rasterized type (or use Type › Warp Text)".into())),
@@ -232,22 +405,36 @@ fn warp_layer(
         LayerContent::Shape(sh) => crate::vector_cmds::map_shape(sh, None, Some(w))?,
         LayerContent::Smart(sm) => {
             // Store in source space: undo the placement (affine, or Distort / Perspective) around the warp.
-            let inv = crate::smart_cmds::placement(sm).inverse().ok_or_else(|| EngineError::Other("the smart object's transform is degenerate".into()))?;
-            let corners =
-                [[w.bounds[0], w.bounds[1]], [w.bounds[2], w.bounds[1]], [w.bounds[2], w.bounds[3]], [w.bounds[0], w.bounds[3]]].map(|p| hom_apply(&inv, p));
-            let sb = corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
-            let src_warp = match w.style {
-                WarpStyle::None => None,
-                WarpStyle::Custom => {
-                    let mesh = w.to_mesh(1, 1).map_points(|p| hom_apply(&inv, p));
-                    // A `mesh` parameter's knots span the contents, not the warp box's image (#4113).
-                    match frames.and_then(|f| f.get(&l.id)).and_then(|&c| content_frame_warp(&mesh, c, sb)) {
-                        Some(cw) => Some(cw),
-                        None => Some(Warp::custom(mesh, sb)),
+            let h = crate::smart_cmds::placement(sm);
+            let inv = h.inverse().ok_or_else(|| EngineError::Other("the smart object's transform is degenerate".into()))?;
+            let corners = box_corners(w.bounds).map(|p| hom_apply(&inv, p));
+            let seen = corners.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]);
+            let stored = stored_source_box(sm, w.bounds);
+            let sb = stored.unwrap_or(seen);
+            let shown = smart_warp_doc_space_of(sm).filter(|s| stored.is_some() && s == w);
+            let src_warp = if shown.is_some() {
+                // Warp mode's view of the stored warp, untouched: it stays exactly as it was.
+                sm.warp.clone()
+            } else if let Some(sw) = stored.filter(|_| !is_affine(&h)).and_then(|sb| stored_edit_in_source(w, &inv, sb)) {
+                Some(sw)
+            } else if let Some(sw) =
+                sources.get(&l.id).filter(|_| stored.is_none() && frames.is_none() && !scales_and_moves(&h)).and_then(|&sbox| doc_warp_in_source(w, &h, &inv, sbox))
+            {
+                Some(sw)
+            } else {
+                match w.style {
+                    WarpStyle::None => None,
+                    WarpStyle::Custom => {
+                        let mesh = w.to_mesh(1, 1).map_points(|p| hom_apply(&inv, p));
+                        // A `mesh` parameter's knots span the contents, not the warp box's image (#4113).
+                        match frames.and_then(|f| f.get(&l.id)).and_then(|&c| content_frame_warp(&mesh, c, sb)) {
+                            Some(cw) => Some(cw),
+                            None => Some(Warp::custom(mesh, sb)),
+                        }
                     }
+                    WarpStyle::Cylinder => cylinder_in_source(w, &inv, sb),
+                    _ => Some(Warp { bounds: sb, mesh: None, ..w.clone() }),
                 }
-                WarpStyle::Cylinder => cylinder_in_source(w, &inv, sb),
-                _ => Some(Warp { bounds: sb, mesh: None, ..w.clone() }),
             };
             sm.warp = src_warp.filter(|w| !w.is_identity());
             // Fallback appearance for sources that can't be re-rendered.
@@ -478,18 +665,18 @@ fn apply(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 /// The edit of [`apply`]: the layer and the selection outline.
 fn warp_doc(doc: &mut Document, id: LayerId, w: &Warp, rect: Rect, interp: Interp, content_knots: bool, ctl: &Interrupt) -> Result<()> {
     let sel = doc.selection.clone();
-    let frames = content_knots.then(|| {
-        let mut f = Frames::new();
-        if let Some(l) = doc.layer(id) {
-            source_frames(doc, l, &mut f);
-        }
-        f
-    });
+    // The smart objects' source boxes: a `mesh` parameter's knots span them (#4113), and a warp
+    // under a turned or perspective placement is stored over them (`doc_warp_in_source`).
+    let mut sources = Frames::new();
+    if let Some(l) = doc.layer(id) {
+        source_frames(doc, l, &mut sources);
+    }
+    let frames = content_knots.then(|| sources.clone());
     let is_group = doc.layer(id).is_some_and(Layer::is_group);
     let group = crate::transform_cmds::group_locks(doc, id);
     crate::extra_cmds::background_to_layer(doc, id);
     let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
-    warp_layer(if is_group { None } else { sel.as_ref() }, group, l, w, rect, interp, frames.as_ref(), ctl)?;
+    warp_layer(if is_group { None } else { sel.as_ref() }, group, l, w, rect, interp, frames.as_ref(), &sources, ctl)?;
     let snapshot = doc.clone();
     if let Some(l) = doc.layer_mut(id) {
         crate::transform_cmds::refresh_text(&snapshot, l);
@@ -508,25 +695,22 @@ pub enum Split {
     Remove,
 }
 
-/// The default warp draws rule-of-thirds guides on its single patch. Make those real sections
-/// before a split, so the cut divides the grid on screen instead of replacing it. A one-way split
-/// keeps only the thirds across its line and drops the ones it replaces (#12495).
-fn commit_default_sections(mesh: &mut BezierMesh, how: Split) {
-    if !matches!(how, Split::Vertical) {
-        let _ = mesh.split_u(1.0 / 3.0);
-        let _ = mesh.split_u(2.0 / 3.0);
-    }
-    if !matches!(how, Split::Horizontal) {
-        let _ = mesh.split_v(1.0 / 3.0);
-        let _ = mesh.split_v(2.0 / 3.0);
-    }
+/// The default warp draws rule-of-thirds guides on its single patch. A crosswise split makes
+/// those real sections first, so the cut divides the grid on screen instead of replacing it. A
+/// one-way split adds only its own line: as in Photoshop, the thirds across it stay virtual
+/// guides (drawn by the UI on a grid that is one patch along that direction), with no anchors.
+fn commit_default_sections(mesh: &mut BezierMesh) {
+    let _ = mesh.split_u(1.0 / 3.0);
+    let _ = mesh.split_u(2.0 / 3.0);
+    let _ = mesh.split_v(1.0 / 3.0);
+    let _ = mesh.split_v(2.0 / 3.0);
 }
 
 /// Applies a split (or removes the split nearest `at`) on `w`'s mesh (presets become custom).
 pub fn split_warp(w: &Warp, at: Option<[f64; 2]>, how: Split) -> Option<Warp> {
     let mut mesh = w.to_mesh(1, 1);
-    if !matches!(how, Split::Remove) && w.style == WarpStyle::Custom && mesh.us.len() == 2 && mesh.vs.len() == 2 {
-        commit_default_sections(&mut mesh, how);
+    if matches!(how, Split::Crosswise) && w.style == WarpStyle::Custom && mesh.us.len() == 2 && mesh.vs.len() == 2 {
+        commit_default_sections(&mut mesh);
     }
     let (s, t) = match at {
         Some(p) => mesh.param_at(p),

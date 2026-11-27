@@ -1,7 +1,7 @@
 use crate::{EngineError, Result};
 
 use super::history::fix_selection;
-use super::{DocState, Document, LayerId, Session, channel_cmds};
+use super::{DocState, Document, LayerId, Session, channel_cmds, smart_cmds};
 
 /// Move item `i` of `v` to position `to`, clamped to the end. Returns where it went; `None` when
 /// `i` is out of range.
@@ -216,11 +216,17 @@ impl Session {
         // A saved copy can reuse a closed source's persisted ID. Give the new tab another ID so
         // a closed clone source stays invalid until the user explicitly picks a new source.
         // Persisted IDs can overlap the allocator, so check every replacement too.
-        while self.docs.iter().any(|st| st.doc.id == doc.id) || crate::registry::hooks().doc_id_reserved.iter().any(|reserved| reserved(self, doc.id)) {
+        while self.docs.iter().any(|st| st.doc.id == doc.id) || self.presets.clone.slots.iter().any(|slot| slot.document == Some(doc.id)) {
             doc.id = photocraft_doc::DocId::fresh();
         }
         self.open_document_order.push(doc.id);
         let mut st = DocState::new(doc, path);
+        // An opened document's effects and Smart Filters lists start collapsed too, unless Expand
+        // New Effects is on: as for the ones added later (`fx_view_cmds::NewEffects`), their rows
+        // open from the disclosure triangle when wanted. Groups keep the state the file saved.
+        if !crate::commands::layer_panel_option(self, "expandNewEffects", false) {
+            st.fx_collapsed = crate::fx_view_cmds::with_children(&st.doc);
+        }
         st.history.max_states = self.prefs.get().performance.history_states.max(1) as usize;
         st.history.max_bytes = self.prefs.get().performance.history_cap_bytes();
         st.history.non_linear = self.prefs.get().history_options.allow_non_linear_history;
@@ -262,11 +268,12 @@ impl Session {
         if index >= self.docs.len() {
             return None;
         }
-        for closing in &crate::registry::hooks().document_closing {
-            closing(self, index);
-        }
+        smart_cmds::on_close(self, index);
         if let Some(id) = self.docs.get(index).map(|d| d.doc.id) {
             self.cancel_jobs_on(id);
+            self.subject_cache.forget_doc(id);
+            self.object_finder.forget_doc(id);
+            self.presets.clone.forget_doc(id);
             if self.link_missing.iter().any(|(d, _)| *d == id.0) {
                 self.link_missing.retain(|(d, _)| *d != id.0);
             }
@@ -276,6 +283,7 @@ impl Session {
         self.pcraft_caches.remove(&d.doc.id);
         self.documents_generation = self.documents_generation.wrapping_add(1);
         self.open_document_order.retain(|&id| id != d.doc.id);
+        crate::genai_cmds::forget_gone(self);
         self.active = if self.docs.is_empty() {
             None
         } else {

@@ -23,6 +23,7 @@
 
 use craft_psd::descriptor::{Class, Descriptor, Id, ReferenceItem, UnicodeString, Value};
 use photocraft_algo::perspective::{PerspectiveMap, Plane, Straighten, straighten};
+use photocraft_algo::transform::Homography;
 use photocraft_doc::SmartFilter;
 use serde_json::{Value as J, json};
 
@@ -231,6 +232,71 @@ pub(super) fn export_item(sf: &SmartFilter) -> Result<Descriptor, String> {
     Ok(item)
 }
 
+/// The placement corners a `perspectiveWarpTransform` was applied at (`PuX0..3`, `PuY0..3`), in
+/// the smart object's `Trnf` corner order.
+fn applied_at(f: &Descriptor) -> Option<[[f64; 2]; 4]> {
+    let c = |i: usize| {
+        let n = |k: String| super::num(f.get(&k)).filter(|v| v.is_finite());
+        Some([n(format!("PuX{i}"))?, n(format!("PuY{i}"))?])
+    };
+    Some([c(0)?, c(1)?, c(2)?, c(3)?])
+}
+
+/// The projective map taking the corners `from` onto the corners `to`.
+fn quad_to_quad(from: [[f64; 2]; 4], to: [[f64; 2]; 4]) -> Option<Homography> {
+    let unit = [0.0, 0.0, 1.0, 1.0];
+    Some(Homography::rect_to_quad(unit, to)?.mul(&Homography::rect_to_quad(unit, from)?.inverse()?))
+}
+
+/// Imported Perspective Warp smart filters laid out for the placement they were applied at.
+/// Photoshop keeps a filter's planes where they were drawn, with the smart object's corners at
+/// that time (`PuX`/`PuY`), and maps them onto the corners the layer has now (`trnf`, its `Trnf`)
+/// when it renders: a copy moved or scaled after the filter was applied keeps it on its content.
+/// Our planes are in document pixels for the placement as it is, so they are mapped here. A map
+/// that doesn't keep every plane finite and non-degenerate leaves the planes as stored.
+pub(super) fn follow_placement(filters: &mut [SmartFilter], trnf: [[f64; 2]; 4]) {
+    for f in filters.iter_mut().filter(|f| handles(&f.command)) {
+        let Ok(Some(item)) = template(&f.params) else { continue };
+        let Some(at) = get_desc(&item, "Fltr").and_then(applied_at) else { continue };
+        let same = at.iter().flatten().zip(trnf.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6);
+        if same {
+            continue;
+        }
+        let Some(h) = quad_to_quad(at, trnf) else { continue };
+        let Some(mut planes) = f.params.get("planes").and_then(|p| serde_json::from_value::<Vec<Plane>>(p.clone()).ok()) else { continue };
+        for c in planes.iter_mut().flat_map(|p| p.src.iter_mut().chain(p.dst.iter_mut())) {
+            let (x, y) = h.apply(c[0], c[1]);
+            *c = [x, y];
+        }
+        if planes.iter().flat_map(|p| p.src.iter().chain(&p.dst)).flatten().all(|v| v.is_finite())
+            && PerspectiveMap::new(&planes).is_some()
+            && let Ok(v) = serde_json::to_value(&planes)
+        {
+            f.params["planes"] = v;
+        }
+    }
+}
+
+/// Export: the planes are written for the placement being written (`trnf`, the `Trnf` corners),
+/// so the `PuX`/`PuY` of every Perspective Warp item in `fx` (a `filterFX`) become those corners
+/// and Photoshop maps the planes onto the layer unchanged. Kept stale after the layer moved, they
+/// made Photoshop move the already moved planes a second time. Items without them (older
+/// Photoshop) take the planes as document pixels already.
+pub(super) fn anchor_to_placement(fx: &mut Descriptor, trnf: [[f64; 2]; 4]) {
+    let Some(Value::List(items)) = fx.items.iter_mut().find(|(k, _)| k.is("filterFXList")).map(|(_, v)| v) else { return };
+    for item in items.iter_mut() {
+        let Value::Descriptor(item) = item else { continue };
+        let Some(Value::Descriptor(f)) = item.items.iter_mut().find(|(k, _)| k.is("Fltr")).map(|(_, v)| v) else { continue };
+        if !f.class_id.is(CLASS) || applied_at(f).is_none() {
+            continue;
+        }
+        for (i, [x, y]) in trnf.into_iter().enumerate() {
+            set(f, &format!("PuX{i}"), Value::Double(x));
+            set(f, &format!("PuY{i}"), Value::Double(y));
+        }
+    }
+}
+
 fn write_geometry(f: &mut Descriptor, planes: &[Plane]) {
     let (src, dst, quads) = geometry(planes);
     set(f, "vertices", src);
@@ -326,6 +392,45 @@ mod tests {
             let f = filter_from_item(&src);
             assert_eq!(item_for_filter(&f).unwrap(), src);
         }
+    }
+
+    fn planes(f: &SmartFilter) -> Vec<Plane> {
+        serde_json::from_value(f.params["planes"].clone()).unwrap()
+    }
+
+    /// Photoshop maps a Perspective Warp's planes from the corners the smart object had when the
+    /// filter was applied (`PuX`/`PuY`) onto its corners now (`Trnf`): a copy scaled and moved
+    /// after the filter keeps it on its content. Read as document pixels, the planes of such a
+    /// copy (a mockup's duplicated layers) landed off the layer.
+    #[test]
+    fn planes_follow_the_placement_from_where_they_were_applied() {
+        let mut filters = vec![filter_from_item(&one_plane())];
+        follow_placement(&mut filters, V);
+        assert_eq!(planes(&filters[0]), vec![Plane { src: V, dst: W }], "applied where the layer is: as stored");
+
+        // The layer scaled 2× and moved by (10, 5) since.
+        let moved = |[x, y]: [f64; 2]| [2.0 * x + 10.0, 2.0 * y + 5.0];
+        follow_placement(&mut filters, V.map(moved));
+        let got = planes(&filters[0]);
+        for (a, b) in got[0].src.iter().chain(&got[0].dst).zip(V.map(moved).iter().chain(&W.map(moved))) {
+            assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9, "{got:?}");
+        }
+    }
+
+    /// Written back, the item says it is laid out for the placement written: Photoshop then maps
+    /// the planes by identity. Left stale, it moved planes we had already moved a second time.
+    #[test]
+    fn export_anchors_the_planes_to_the_written_placement() {
+        let mut fx = Descriptor::new("null").with("filterFXList", Value::List(vec![Value::Descriptor(one_plane())]));
+        let q = [[90.0, 65.0], [330.0, 65.0], [330.0, 245.0], [90.0, 245.0]];
+        anchor_to_placement(&mut fx, q);
+        let Some(Value::List(items)) = fx.get("filterFXList") else { panic!() };
+        let Value::Descriptor(item) = &items[0] else { panic!() };
+        assert_eq!(get_desc(item, "Fltr").and_then(applied_at), Some(q));
+        // Read back at that placement, the planes are as written.
+        let mut filters = vec![filter_from_item(item)];
+        follow_placement(&mut filters, q);
+        assert_eq!(planes(&filters[0]), vec![Plane { src: V, dst: W }]);
     }
 
     #[test]

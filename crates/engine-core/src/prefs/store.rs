@@ -9,7 +9,6 @@ pub struct PrefsStore {
     values: Preferences,
     rev: u64,
     catalog_rev: u64,
-    section_revs: std::collections::BTreeMap<String, u64>,
 }
 
 impl PrefsStore {
@@ -20,17 +19,10 @@ impl PrefsStore {
     pub fn edit<R>(&mut self, f: impl FnOnce(&mut Preferences) -> R) -> R {
         let before = (&self.values.shortcuts, &self.values.alternate_shortcuts, &self.values.toolbar);
         let before = (before.0.clone(), before.1.clone(), before.2.clone());
-        let sections = self.values.sections.clone();
         self.rev += 1;
         let result = f(&mut self.values);
         if (&before.0, &before.1, &before.2) != (&self.values.shortcuts, &self.values.alternate_shortcuts, &self.values.toolbar) {
             self.catalog_rev = self.catalog_rev.wrapping_add(1);
-        }
-        for key in sections.keys().chain(self.values.sections.keys()).collect::<std::collections::BTreeSet<_>>() {
-            if sections.get(key) != self.values.sections.get(key) {
-                let revision = self.section_revs.entry(key.clone()).or_default();
-                *revision = revision.wrapping_add(1);
-            }
         }
         result
     }
@@ -38,20 +30,16 @@ impl PrefsStore {
     pub fn catalog_rev(&self) -> u64 {
         self.catalog_rev
     }
-    /// Revision of a framework preference section.
-    pub fn section_rev(&self, key: &str) -> u64 {
-        self.section_revs.get(key).copied().unwrap_or_default()
-    }
     pub fn rev(&self) -> u64 {
         self.rev
     }
 }
 
-/// The preferences file format written by [`SavedPrefsExt::prefs_value`](crate::prefs::SavedPrefsExt::prefs_value). 2: Use Shift Key for Tool
+/// The preferences file format written by [`Session::prefs_value`]. 2: Use Shift Key for Tool
 /// Switch stored as chosen (before, a stored `false` was the old default; see `load_prefs_json`).
 pub const PREFS_VERSION: u64 = 2;
 
-/// A saved preference [`SavedPrefsExt::load_prefs_json`](crate::prefs::SavedPrefsExt::load_prefs_json) couldn't read (a wrong type, an unknown
+/// A saved preference [`Session::load_prefs_json`] couldn't read (a wrong type, an unknown
 /// choice) and left at its default.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InvalidPref {
@@ -98,7 +86,7 @@ where
     }
 }
 
-/// One section of a preferences file (`performance`, …) read as [`SavedPrefsExt::load_prefs_json`](crate::prefs::SavedPrefsExt::load_prefs_json)
+/// One section of a preferences file (`performance`, …) read as [`Session::load_prefs_json`]
 /// reads it: a value of the wrong type keeps its default and the rest still loads (#6611).
 /// Startup reads the graphics settings with it before a session exists.
 pub fn read_section<T>(v: Value) -> T
@@ -170,24 +158,5 @@ mod revision_tests {
             p.shortcuts.insert("example".into(), "A".into());
         });
         assert_eq!(prefs.catalog_rev(), before.wrapping_add(1));
-    }
-
-    #[test]
-    fn section_revisions_change_independently() {
-        let mut prefs = PrefsStore::default();
-        prefs.edit(|p| {
-            p.sections.insert("one".into(), json!({"value": 1}));
-        });
-        let one = prefs.section_rev("one");
-        let two = prefs.section_rev("two");
-        prefs.edit(|p| {
-            p.sections.insert("two".into(), json!({"value": 2}));
-        });
-        assert_eq!(prefs.section_rev("one"), one);
-        assert_eq!(prefs.section_rev("two"), two.wrapping_add(1));
-        prefs.edit(|p| {
-            p.sections.remove("one");
-        });
-        assert_eq!(prefs.section_rev("one"), one.wrapping_add(1));
     }
 }

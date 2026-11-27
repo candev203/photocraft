@@ -5,16 +5,10 @@ use photocraft_engine::Session;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
 
-fn app() -> Box<PhotocraftApp> {
-    app_over(None)
-}
-
-/// The app over the file service `files` (the framework takes it when the app is built).
-fn app_over(files: Option<std::sync::Arc<dyn craft::host::Files>>) -> Box<PhotocraftApp> {
+fn app() -> PhotocraftApp {
     let mut app = PhotocraftApp::new(
         Session::new(),
         Services {
-            files,
             import: Some(Box::new(|name, bytes, opts| {
                 photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
             })),
@@ -60,7 +54,7 @@ fn new_document_psd_and_subsequent_save_as_adopt_the_written_file_name() {
         }));
         let id = app.session.active().unwrap().doc.id;
         let revision = app.session.active().unwrap().revision;
-        let ctx = app.ctx().clone();
+        let ctx = egui::Context::default();
         menus::invoke(&mut app, &ctx, "file.saveAs", json!({"path": "作品/My image.PSD"})).unwrap();
         assert_eq!(identity(&app), ("My image.PSD".into(), Some("作品/My image.PSD".into()), revision, revision));
         assert_eq!(app.session.active().unwrap().doc.id, id);
@@ -112,16 +106,22 @@ fn save_copy_and_export_keep_the_editable_document_identity() {
     let before = identity(&app);
     app.write_document("copy.psd".into(), &ExportSettings::default(), true).unwrap();
     assert_eq!(identity(&app), before);
-    crate::export_dialog::replay(&mut app, &json!({"format": "png", "scale": 100, "path": "export.png"})).unwrap();
+    let (dialog, _) = crate::file_dialog::fake(vec![Some(crate::file_dialog::FileDialogAnswer::SaveTo("export.png".into()))]);
+    app.services.file_dialog = Some(dialog);
+    let ctx = egui::Context::default();
+    crate::export_dialog::confirm(&mut app, json!({"format": "png", "scale": 100}).as_object().unwrap()).unwrap();
+    app.poll_file_dialog(&ctx, None);
     assert_eq!(identity(&app), before);
     assert!(app.ui.status.starts_with("Exported export.png"), "{}", app.ui.status);
 }
 
 #[test]
 fn web_download_and_automation_saves_use_the_same_identity_completion() {
-    let mut app = app_over(Some(std::sync::Arc::new(craft::host::ScriptedFiles::answering([craft::host::Picked::Paths(vec!["Untitled-1.psd".into()])]))));
+    let mut app = app();
+    let (dialog, _) = crate::file_dialog::fake(vec![Some(crate::file_dialog::FileDialogAnswer::SaveTo("Untitled-1.psd".into()))]);
+    app.services.file_dialog = Some(dialog);
     app.save_as(None).unwrap();
-    app.poll_file_dialog();
+    app.poll_file_dialog(&egui::Context::default(), None);
     assert_eq!(app.session.active().unwrap().doc.name, "Untitled-1.psd");
     app.save_automation(Some("保存/agent save.psd".into())).unwrap();
     assert_eq!(app.session.active().unwrap().doc.name, "agent save.psd");
@@ -132,10 +132,10 @@ fn web_download_and_automation_saves_use_the_same_identity_completion() {
 /// layered original and the edits stay unsaved (#2550).
 #[test]
 fn save_as_flat_keeps_the_layered_original() {
+    let ctx = egui::Context::default();
     // A layered document, and a one-layer one (the issue's case: the dialog offered a JPEG).
     for layered in [true, false] {
         let mut app = app();
-        let ctx = app.ctx().clone();
         if !layered {
             app.run("file.new", json!({"width": 4, "height": 4, "name": "Untitled-2"})).unwrap();
         }
@@ -166,7 +166,6 @@ fn save_as_flat_keeps_the_layered_original() {
         w.borrow_mut().push(path.to_string());
         Ok(())
     }));
-    let ctx = app.ctx().clone();
     let before = identity(&app);
     menus::invoke(&mut app, &ctx, "file.saveAs", json!({"path": "flat.jpg", "jpegFormat": "baseline"})).unwrap();
     assert_eq!(*written.borrow(), ["flat.jpg"]);
@@ -182,8 +181,7 @@ fn save_as_flat_retargets_a_flat_document() {
     assert_eq!(app.session.active().unwrap().path.as_deref(), Some("shot.png"));
     app.save_as(Some("shot.jpg".into())).unwrap();
     // JPEG Options asks first; OK writes.
-    let ctx = app.ctx().clone();
-    crate::format_prompts::confirm(&mut app, &ctx);
+    crate::jpeg_options_ui::confirm(&mut app, &egui::Context::default());
     let st = app.session.active().unwrap();
     assert_eq!((st.doc.name.as_str(), st.path.as_deref()), ("shot.jpg", Some("shot.jpg")));
     assert_eq!(st.saved_revision, st.revision);
@@ -205,6 +203,51 @@ fn automation_flat_save_is_a_copy() {
     assert_eq!(st.saved_revision, st.revision);
 }
 
+/// Preferences › File Handling › Image Previews reaches the exporter of Save As, Save and
+/// automation saves: Always and Ask When Saving embed the PSD thumbnail, Never doesn't.
+#[test]
+fn image_previews_preference_reaches_the_exporter() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut app = app();
+    let log = seen.clone();
+    app.services.export = Some(Box::new(move |_, _, settings: &ExportSettings| {
+        log.borrow_mut().push(settings.image_previews);
+        Ok((b"out".to_vec(), Vec::new()))
+    }));
+    let ctx = egui::Context::default();
+    for (value, expect) in [("always", true), ("never", false), ("ask", true)] {
+        app.run("prefs.set", json!({"path": "fileHandling.imagePreviews", "value": value})).unwrap();
+        seen.borrow_mut().clear();
+        menus::invoke(&mut app, &ctx, "file.saveAs", json!({"path": format!("{value}.psd")})).unwrap();
+        menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
+        app.save_automation(Some(format!("{value} agent.psd"))).unwrap();
+        assert_eq!(*seen.borrow(), [expect; 3], "{value}");
+    }
+}
+
+/// Preferences › File Handling › Maximize PSD and PSB File Compatibility reaches the exporter of
+/// Save As, Save and automation saves: Always and Ask When Saving keep the PSD's real merged
+/// image, Never doesn't.
+#[test]
+fn maximize_compatibility_preference_reaches_the_exporter() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut app = app();
+    let log = seen.clone();
+    app.services.export = Some(Box::new(move |_, _, settings: &ExportSettings| {
+        log.borrow_mut().push(settings.psd_maximize_compatibility);
+        Ok((b"out".to_vec(), Vec::new()))
+    }));
+    let ctx = egui::Context::default();
+    for (value, expect) in [("always", true), ("never", false), ("ask", true)] {
+        app.run("prefs.set", json!({"path": "fileHandling.maximizePsdCompatibility", "value": value})).unwrap();
+        seen.borrow_mut().clear();
+        menus::invoke(&mut app, &ctx, "file.saveAs", json!({"path": format!("{value}.psd")})).unwrap();
+        menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
+        app.save_automation(Some(format!("{value} agent.psd"))).unwrap();
+        assert_eq!(*seen.borrow(), [expect; 3], "{value}");
+    }
+}
+
 /// Preferences › File Handling › Save Full-Size Composite in .pcraft Files reaches the exporter
 /// of Save As, Save and automation saves, and is off by default.
 #[test]
@@ -217,7 +260,7 @@ fn full_composite_preference_reaches_the_exporter() {
         log.borrow_mut().push(settings.io_options().pcraft_full_composite);
         Ok((b"out".to_vec(), Vec::new()))
     }));
-    let ctx = app.ctx().clone();
+    let ctx = egui::Context::default();
     for value in [true, false] {
         app.run("prefs.set", json!({"path": "fileHandling.pcraftFullComposite", "value": value})).unwrap();
         seen.borrow_mut().clear();
@@ -321,4 +364,72 @@ fn unconfirmed_download_names_the_document_but_keeps_it_unsaved() {
     app.services.write_unconfirmed = false;
     app.save_as(Some("download.psd".into())).unwrap();
     assert!(!app.has_unsaved_work());
+}
+
+/// File › Save writes a document back to its own layered TIFF, as Photoshop does, instead of
+/// asking for a name. A Lab document, which a TIFF saves flat, still goes through Save As.
+#[test]
+fn save_writes_a_layered_tiff_back_in_place() {
+    let mut app = app();
+    app.run("prefs.set", json!({"path": "fileHandling.askBeforeSavingLayeredTiff", "value": false})).unwrap();
+    let written = Rc::new(RefCell::new(Vec::new()));
+    let log = written.clone();
+    app.services.write = Some(Box::new(move |path, _| {
+        log.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    let ctx = egui::Context::default();
+    // TIFF Options answered up front: a save to a TIFF asks them otherwise.
+    menus::invoke(&mut app, &ctx, "file.saveAs", json!({"path": "mock.tif", "tiffLayers": true})).unwrap();
+    app.run("layer.new.layer", json!({})).unwrap();
+    menus::invoke(&mut app, &ctx, "file.save", json!({"tiffLayers": true})).unwrap();
+    assert_eq!(*written.borrow(), ["mock.tif", "mock.tif"]);
+    let st = app.session.active().unwrap();
+    assert_eq!((st.path.as_deref(), st.saved_revision), (Some("mock.tif"), st.revision));
+    assert!(app.file_dialog.is_none());
+
+    app.run("image.mode.lab", json!({})).unwrap();
+    let _ = menus::invoke(&mut app, &ctx, "file.save", json!({}));
+    assert_eq!(written.borrow().len(), 2, "a Lab document is not flattened over its TIFF");
+}
+
+/// Save As in an Edit Contents document asks for a file instead of writing into the smart object,
+/// and the saved file no longer feeds the smart object; File › Save still writes into it.
+#[test]
+fn save_as_from_edit_contents_asks_for_a_file() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    app.run("paint.stroke", json!({"points": [[0, 0, 1], [3, 3, 1]], "size": 2, "color": "#ff0000"})).unwrap();
+    app.run("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    app.run("layer.smartObjects.editContents", json!({})).unwrap();
+    let child = app.session.active().unwrap().doc.id;
+    app.run("layer.new.layer", json!({})).unwrap();
+
+    let (dialog, asked) = crate::file_dialog::fake(vec![Some(crate::file_dialog::FileDialogAnswer::SaveTo("contents.psd".into()))]);
+    app.services.file_dialog = Some(dialog);
+    menus::invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
+    assert!(app.file_dialog.is_some(), "Save As opens the save dialog");
+    app.poll_file_dialog(&ctx, None);
+    assert_eq!(asked.borrow().len(), 1);
+    let st = app.session.active().unwrap();
+    assert_eq!((st.doc.id, st.path.as_deref()), (child, Some("contents.psd")));
+    assert!(!app.session.smart_links.iter().any(|l| l.child == child), "the saved file is no longer the smart object's contents");
+}
+
+/// File › Save in an Edit Contents document writes into the smart object without a dialog.
+#[test]
+fn save_from_edit_contents_writes_into_the_smart_object() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    app.run("paint.stroke", json!({"points": [[0, 0, 1], [3, 3, 1]], "size": 2, "color": "#ff0000"})).unwrap();
+    app.run("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    app.run("layer.smartObjects.editContents", json!({})).unwrap();
+    let child = app.session.active().unwrap().doc.id;
+    app.run("layer.new.layer", json!({})).unwrap();
+    let (dialog, asked) = crate::file_dialog::fake(vec![]);
+    app.services.file_dialog = Some(dialog);
+    let r = menus::invoke(&mut app, &ctx, "file.save", json!({})).unwrap();
+    assert_eq!(r["path"], "smart object");
+    assert!(app.file_dialog.is_none() && asked.borrow().is_empty());
+    assert!(app.session.smart_links.iter().any(|l| l.child == child), "still linked");
 }

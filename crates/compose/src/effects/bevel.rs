@@ -29,6 +29,11 @@ pub struct BevelGeom {
     pub pillow: bool,
     /// Chisel Soft: extra tent width over the chiselled height map.
     pub chisel_soft: f32,
+    /// Stroke Emboss: an inner bevel of the stroke's outer outline (the shape with the stroke
+    /// effect's outside band), shading only where the stroke is ([`stroke_emboss_maps`]) and
+    /// painted over the composited layer. Without a stroke effect it shows nothing, as in
+    /// Photoshop.
+    pub stroke: bool,
 }
 
 pub fn bevel_geom(b: &Bevel) -> BevelGeom {
@@ -53,6 +58,7 @@ pub fn bevel_geom(b: &Bevel) -> BevelGeom {
         depth: b.depth * if smooth { width } else { size / 2.0 } * sign,
         pillow: b.style == BevelStyle::PillowEmboss,
         chisel_soft: if b.technique == BevelTechnique::ChiselSoft { (size / 4.0).max(1.0) } else { 0.0 },
+        stroke: b.style == BevelStyle::StrokeEmboss,
     }
 }
 
@@ -61,7 +67,12 @@ pub fn bevel_geom(b: &Bevel) -> BevelGeom {
 /// edge), slightly blurred for Chisel Soft. The distance puts the edge by the anti-aliased
 /// coverage of its pixels ([`bevel_dist_inside`]), so a facet is planar at any angle. Soften blurs
 /// the result.
-fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, patterns: &PreparedPatterns<'_>) -> Map {
+///
+/// Also returns the bevel's own reach for the styles that paint outside the shape, when a contour
+/// or texture is on: the height before them, softened the same way. Both can raise pixels the
+/// bevel never reaches (a texture adds height over the whole map; a contour that starts high
+/// lifts every flat pixel), which must not count as on the bevel ([`bevel_maps_in`]).
+fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, patterns: &PreparedPatterns<'_>) -> (Map, Option<Map>) {
     let size = b.size.max(1.0);
     let mut h = if b.technique == BevelTechnique::Smooth {
         let mut h = shape.clone();
@@ -71,10 +82,19 @@ fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, pattern
         let [din, dout] = bevel_dists(shape, size);
         let soft = g.chisel_soft > 0.0;
         let w = shape.w;
+        let first = if g.stroke { bevel_chisel_h(BevelPaint::Inner, size, 0.5, 0.0, soft) } else { 0.0 };
         let v = par_fill(w, shape.h, 0.0, |y, row| {
             for (x, o) in row.iter_mut().enumerate() {
                 let i = y * w + x;
-                *o = bevel_chisel_h(g.paint, size, din[i], dout[i], soft);
+                *o = if g.stroke {
+                    // Stroke Emboss: the outer ramp beyond the edge and the inner one within it (the
+                    // outer one is flat at its top inside), so a stroke on either side is shaded. The
+                    // inner ramp continues from the outer one's top: its first pixel adds no step.
+                    bevel_chisel_h(BevelPaint::Outer, size, din[i], dout[i], soft)
+                        + (bevel_chisel_h(BevelPaint::Inner, size, din[i], dout[i], soft) - first).max(0.0)
+                } else {
+                    bevel_chisel_h(g.paint, size, din[i], dout[i], soft)
+                };
             }
         });
         let mut h = Map { w, h: shape.h, v };
@@ -85,15 +105,15 @@ fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, pattern
         }
         h
     };
+    let texture = b.texture.as_ref().and_then(|t| patterns.get(&t.id, &t.name).map(|tile| (t, tile)));
+    let mut reach = (g.paint != BevelPaint::Inner && (b.contour.is_some() || texture.is_some())).then(|| h.clone());
     // Contour element: the height profile through the contour.
     if let Some(c) = &b.contour {
         h = apply_lut(h, Some(bevel_contour_lut(c)));
     }
     // Texture element: the pattern's luminance as extra height, scaled so a full-contrast step
     // at 100 % depth slopes like the bevel at its depth.
-    if let Some(t) = &b.texture
-        && let Some(tile) = patterns.get(&t.id, &t.name)
-    {
+    if let Some((t, tile)) = texture {
         let unit = if b.depth.abs() > 1e-6 { (g.depth / b.depth).abs().max(1e-3) } else { g.width.max(1.0) };
         let place = Placement::anchored(tex.anchor, t.link, t.phase, t.scale, 0.0);
         let k = t.depth / unit;
@@ -117,8 +137,11 @@ fn bevel_height(shape: &Map, b: &Bevel, g: &BevelGeom, tex: &TextureCtx, pattern
     }
     if b.soften >= 1.0 {
         tent(&mut h, b.soften);
+        if let Some(r) = &mut reach {
+            tent(r, b.soften);
+        }
     }
-    h
+    (h, reach)
 }
 
 /// Where a bevel texture tiles: the maps' rectangle, the document's patterns and the linked
@@ -176,8 +199,22 @@ pub fn bevel_chisel_h(paint: BevelPaint, size: f32, din: f32, dout: f32, soft: b
 /// Bevel highlight and shadow maps: `[hi, sh]` (inner or outer) or `[hi, sh, hi_out, sh_out]`
 /// (emboss styles).
 pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &TextureCtx, patterns: &PreparedPatterns<'_>) -> (Vec<Map>, BevelPaint) {
+    bevel_maps_in(shape, &[], b, light, tex, patterns)
+}
+
+/// [`bevel_maps`] for a bevel shading the inside of `shape` only where each of `regions` covers
+/// instead of where `shape` does (Stroke Emboss: the stroke's parts inside and beyond the shape):
+/// a highlight and a shadow map per region, from one height map. No regions: the bevel's own.
+pub(super) fn bevel_maps_in(
+    shape: &Map,
+    regions: &[&Map],
+    b: &Bevel,
+    light: &GlobalLight,
+    tex: &TextureCtx,
+    patterns: &PreparedPatterns<'_>,
+) -> (Vec<Map>, BevelPaint) {
     let g = bevel_geom(b);
-    let hmap = bevel_height(shape, b, &g, tex, patterns);
+    let (hmap, reach) = bevel_height(shape, b, &g, tex, patterns);
     let (angle, altitude) = if b.use_global_light { (light.angle, light.altitude) } else { (b.angle, b.altitude) };
     let (sa, ca) = angle.to_radians().sin_cos();
     let (se, ce) = altitude.to_radians().sin_cos();
@@ -189,10 +226,13 @@ pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &Text
     // bevel-outer-smooth).
     // Outer chisel bevels too: the pixel where their ramp reaches zero still slopes (Photoshop
     // 27.11 shades it, half strength, at `size + 1½` px out).
+    // With a contour or texture, the pixel must also be within the bevel's own reach: either one
+    // raised the whole map's outside, so an emboss shaded the layer's whole effect region.
     let reach_past = g.paint == BevelPaint::Both || (g.paint == BevelPaint::Outer && b.technique != BevelTechnique::Smooth);
-    let on_bevel = |x: i64, y: i64| {
-        hmap.get(x, y) > BEVEL_H_EPS || (reach_past && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| hmap.get(x + dx, y + dy) > BEVEL_H_EPS))
+    let raised = |m: &Map, x: i64, y: i64| {
+        m.get(x, y) > BEVEL_H_EPS || (reach_past && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(dx, dy)| m.get(x + dx, y + dy) > BEVEL_H_EPS))
     };
+    let on_bevel = |x: i64, y: i64| raised(&hmap, x, y) && reach.as_ref().is_none_or(|r| raised(r, x, y));
     // The gloss contour remaps the shading `n · light` before it splits into highlight (above a
     // flat face's own, unmapped `sin(altitude)`) and shadow (below it). Applied to the highlight
     // and shadow amounts instead, a contour that starts high (Rolling Slope - Descending) lit
@@ -203,7 +243,7 @@ pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &Text
     // too, as Photoshop does (oracles bevel-inner-gloss-ramp-peak / -double-ring-aa: faces at
     // the full highlight and a 0.69 shadow). The Linear contour changes nothing either way.
     let gloss = contour_lut(&b.gloss_contour);
-    let shade_into = |depth: f32, region_kind: u8| -> (Map, Map) {
+    let shade_into = |depth: f32, region_kind: u8, region: Option<&Map>| -> (Map, Map) {
         let (mut hi, mut sh) = (Map::new(shape.w, shape.h, 0.0), Map::new(shape.w, shape.h, 0.0));
         // Rows on threads: every pixel reads only `hmap` and `shape`.
         par_units(
@@ -222,7 +262,8 @@ pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &Text
                     let n = [-gx, -gy, 1.0];
                     let len = (n[0] * n[0] + n[1] * n[1] + 1.0).sqrt();
                     let shade = (n[0] * light_v[0] + n[1] * light_v[1] + n[2] * light_v[2]) / len;
-                    let region = if region_kind == 0 { shape.v[i] } else { f32::from(shape.v[i] < 1.0 - INSIDE_EPS && on_bevel(x, y)) };
+                    let region =
+                        if region_kind == 0 { region.map_or(shape.v[i], |r| r.v[i]) } else { f32::from(shape.v[i] < 1.0 - INSIDE_EPS && on_bevel(x, y)) };
                     let k = gloss.as_ref().map_or(shade, |l| lut_at(l, shade)) - se;
                     if k > 0.0 {
                         hi_row[x as usize] = (k / (1.0 - se).max(1e-3)).clamp(0.0, 1.0) * region;
@@ -235,8 +276,15 @@ pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &Text
         (hi, sh)
     };
     let maps = match g.paint {
+        BevelPaint::Inner if !regions.is_empty() => regions
+            .iter()
+            .flat_map(|r| {
+                let (hi, sh) = shade_into(g.depth, 0, Some(r));
+                [hi, sh]
+            })
+            .collect(),
         BevelPaint::Inner | BevelPaint::Outer => {
-            let (hi, sh) = shade_into(g.depth, u8::from(g.paint == BevelPaint::Outer));
+            let (hi, sh) = shade_into(g.depth, u8::from(g.paint == BevelPaint::Outer), None);
             vec![hi, sh]
         }
         BevelPaint::Both => {
@@ -244,8 +292,8 @@ pub(super) fn bevel_maps(shape: &Map, b: &Bevel, light: &GlobalLight, tex: &Text
             // alpha), the outside half (pillow: facing the other way) for the rest of each pixel.
             // A 1 % edge pixel of a pillow emboss takes the outside shading (Photoshop oracle
             // bevel-pillow-smooth), a 75 % one of an emboss mostly the inside (layer_effects).
-            let (hi, sh) = shade_into(g.depth, 0);
-            let (ho, so) = shade_into(if g.pillow { -g.depth } else { g.depth }, 1);
+            let (hi, sh) = shade_into(g.depth, 0, None);
+            let (ho, so) = shade_into(if g.pillow { -g.depth } else { g.depth }, 1, None);
             let mix = |a: Map, b: Map| -> Map {
                 let v = par_fill(a.w, a.h, 0.0, |y, row| {
                     for (x, o) in row.iter_mut().enumerate() {

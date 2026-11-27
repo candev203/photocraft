@@ -19,11 +19,36 @@ macro_rules! paste_target {
 }
 pub(crate) use paste_target;
 
-pub use crate::state::Clip;
+/// Pixels on the session clipboard, with where they came from (for Paste in Place).
+#[derive(Clone, Debug, craft_ui_macros::PlainData)]
+pub struct Clip {
+    /// Original SVG snapshot, when available. The raster mirror belongs to the same source.
+    pub svg: Option<std::sync::Arc<Vec<u8>>>,
+    /// Native colour indices for a multi-component clip, in channel order. Singletons are grayscale.
+    pub components: Option<Vec<usize>>,
+    pub surface: Surface,
+    pub bounds: Rect,
+    /// The copied layer itself, when Copy took a whole layer that Paste should recreate rather
+    /// than rasterize (see [`whole_layer`]): a scratch document in the source's colour holding it.
+    /// `surface` still holds its pixels, for Paste Into, masks, channels and other apps.
+    pub layers: Option<Box<Document>>,
+    /// The source document's resolution (ppi): File › New from the clipboard takes it, as
+    /// Photoshop's Clipboard preset does. None for an image from another app.
+    pub resolution: Option<f32>,
+    /// The document the pixels were copied from: Paste keeps them in place only there, and
+    /// centres them in any other (#8945). None for an image from another app.
+    pub source: Option<DocId>,
+    /// The artboard the pixels were copied from (its id and rect at the time), when they came
+    /// from one: Paste into another board of the same document keeps their place on the board
+    /// ([`board_shift`], #8788). None outside boards, across several, or for a copied board.
+    pub board: Option<(LayerId, Rect)>,
+}
 
-/// A clipboard of `bytes`, an SVG: the bounded original and its raster mirror.
-pub fn clip_from_svg(bytes: &[u8]) -> Result<Clip> {
-    super::vector_clipboard::from_svg(bytes)
+impl Clip {
+    /// Prepare bounded original SVG and its raster mirror before installing the clipboard.
+    pub fn from_svg(bytes: &[u8]) -> Result<Self> {
+        super::vector_clipboard::from_svg(bytes)
+    }
 }
 
 /// Photoshop's layer-based copy (CC 2018 on): with no selection, Copy takes the active layer
@@ -48,9 +73,32 @@ fn scratch_doc(doc: &Document) -> Document {
     copies
 }
 
+/// PSD linked-file blocks: the `lnk` records of `copies` that `dest` doesn't hold yet, to add to
+/// it with the copied layers (`what` names the operation in errors).
+pub(crate) fn missing_linked_sources(copies: &Document, dest: &Document, what: &str) -> Result<Vec<photocraft_doc::PsdGlobalBlock>> {
+    let mut linked = Vec::new();
+    for (signature, key, data) in copies.metadata.psd_global_blocks.iter().filter(|(_, k, _)| matches!(k, b"lnk2" | b"lnk3" | b"lnkD" | b"lnkE")) {
+        if dest.metadata.psd_global_blocks.iter().any(|(_, dk, dd)| dk == key && std::sync::Arc::ptr_eq(dd, data)) {
+            continue;
+        }
+        // The clipboard may contain a subset of a destination block. Compare complete records,
+        // so copying one layer in the same document does not duplicate large embedded files.
+        let missing = photocraft_io::linked::select_items(data, &|_, raw| {
+            !dest.metadata.psd_global_blocks.iter().any(|(_, dk, dd)| dk == key && photocraft_io::linked::contains_item(dd, raw))
+        })
+        .map_err(|e| EngineError::Other(format!("Could not {what} smart-object contents: {e}; the document was not changed")))?;
+        let missing = missing.map(std::sync::Arc::new).unwrap_or_else(|| data.clone());
+        if !missing.is_empty() {
+            linked.try_reserve(1).map_err(|_| EngineError::Other(format!("not enough memory to {what} smart-object source records")))?;
+            linked.push((*signature, *key, missing));
+        }
+    }
+    Ok(linked)
+}
+
 /// Scope linked records to the copied layer tree: a PSD block can also hold files belonging
 /// to unselected or hidden layers, which must not follow this copy into a native save.
-fn copy_linked_sources(source: &Document, copies: &mut Document) -> Result<()> {
+pub(crate) fn copy_linked_sources(source: &Document, copies: &mut Document) -> Result<()> {
     fn collect<'a>(layers: &'a [Layer], depth: usize, paths: &mut std::collections::HashSet<&'a str>) -> Result<()> {
         if depth > photocraft_doc::MAX_GROUP_DEPTH {
             return Err(EngineError::Other("can't copy linked smart objects from layers nested too deeply".into()));
@@ -543,23 +591,7 @@ fn paste_layers(s: &mut Session, layers: &Document, dx: i32, dy: i32, board: Opt
     crate::layer_copy_cmds::translate_copies(&mut copies, &d.doc, dx, dy);
     let patterns: Vec<_> = copies.patterns.iter().filter(|pat| !d.doc.patterns.iter().any(|q| q.id == pat.id)).cloned().collect();
     // A copied smart object may name a PSD-embedded linked file; land its `lnk` block too (#3584).
-    let mut linked = Vec::new();
-    for (signature, key, data) in copies.metadata.psd_global_blocks.iter().filter(|(_, k, _)| matches!(k, b"lnk2" | b"lnk3" | b"lnkD" | b"lnkE")) {
-        if d.doc.metadata.psd_global_blocks.iter().any(|(_, dk, dd)| dk == key && std::sync::Arc::ptr_eq(dd, data)) {
-            continue;
-        }
-        // The clipboard may contain a subset of a destination block. Compare complete records,
-        // so copying one layer in the same document does not duplicate large embedded files.
-        let missing = photocraft_io::linked::select_items(data, &|_, raw| {
-            !d.doc.metadata.psd_global_blocks.iter().any(|(_, dk, dd)| dk == key && photocraft_io::linked::contains_item(dd, raw))
-        })
-        .map_err(|e| EngineError::Other(format!("Could not paste smart-object contents: {e}; the document was not changed")))?;
-        let missing = missing.map(std::sync::Arc::new).unwrap_or_else(|| data.clone());
-        if !missing.is_empty() {
-            linked.try_reserve(1).map_err(|_| EngineError::Other("not enough memory to paste smart-object source records".into()))?;
-            linked.push((*signature, *key, missing));
-        }
-    }
+    let linked = missing_linked_sources(&copies, &d.doc, "paste")?;
     let styles = std::mem::take(&mut copies.text_styles);
     let id = s.edit("Paste", |doc, active| {
         doc.patterns.extend(patterns);
@@ -884,10 +916,9 @@ fn toggle_last_state(s: &mut Session) -> Result<Value> {
     Ok(json!(if redo { s.redo() } else { s.undo() }))
 }
 
-/// Edit › Transform › Again: replay the last `edit.transform` on the selected layers (#6501).
+/// Edit › Transform › Again: replay the last `edit.transform` on the active layer.
 fn transform_again(s: &mut Session) -> Result<Value> {
-    let ids = s.active().map(crate::transform_cmds::selection_targets).unwrap_or_default();
-    let p = transform_again_params(s, &ids)?;
+    let p = transform_again_params(s)?;
     s.execute("edit.transform", p)
 }
 
@@ -895,8 +926,8 @@ fn transform_again(s: &mut Session) -> Result<Value> {
 /// last transform on the copy, as one history step, so pressing it again steps and repeats
 /// (#352). The transform is worked out before anything changes, so a refusal leaves no copy.
 fn transform_again_copy(s: &mut Session) -> Result<Value> {
+    let p = transform_again_params(s)?;
     let id = active_id(s)?;
-    let p = transform_again_params(s, &[id])?;
     let journal = s.journal.len();
     // The steps are recorded (Again on a Copy is not replayable itself): with one layer selected,
     // "duplicate the current layer" plays back on any document, a layer id only on this one.
@@ -919,9 +950,8 @@ fn transform_again_copy(s: &mut Session) -> Result<Value> {
     }
 }
 
-/// The `edit.transform` params that repeat the last transform on the layers `ids` (their frame
-/// together is the box it starts from).
-fn transform_again_params(s: &Session, ids: &[LayerId]) -> Result<Value> {
+/// The `edit.transform` params that repeat the last transform on the active layer.
+fn transform_again_params(s: &Session) -> Result<Value> {
     let (_, last) =
         s.journal.iter().rev().find(|(id, _)| id == "edit.transform").cloned().ok_or(EngineError::Other("there is no transform to repeat".into()))?;
     let (rect, quad) = (last.get("rect").cloned(), last.get("quad").cloned());
@@ -940,8 +970,8 @@ fn transform_again_params(s: &Session, ids: &[LayerId]) -> Result<Value> {
             )
             .ok_or(EngineError::Other("the last transform can't be repeated".into()))?;
             let d = s.active().ok_or(EngineError::NoDocument)?;
-            d.doc.layer(active_id(s)?).ok_or(EngineError::Other("no active layer".into()))?;
-            let b = crate::transform_cmds::transform_bounds_of(&d.doc, ids);
+            let l = d.doc.layer(active_id(s)?).ok_or(EngineError::Other("no active layer".into()))?;
+            let b = crate::transform_cmds::transform_bounds(&d.doc, l);
             if b.is_empty() {
                 return Err(EngineError::Other("nothing to transform".into()));
             }

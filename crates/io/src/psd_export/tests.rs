@@ -584,6 +584,46 @@ fn alpha_names_count_the_merged_transparency() {
     assert!((back.channels[0].opacity - 0.5).abs() < 1e-6);
 }
 
+/// Photoshop 27's `pths` (the saved paths' names) and Origin Path Info (resource 3000) describe the
+/// paths the file was opened with. A path drawn after opening left `pths` naming one path of
+/// three, and Photoshop 27.11 refused the file ("Could not update smart object files because of
+/// a program error"): both are written back only while the saved paths are the opened ones.
+#[test]
+fn kept_path_list_and_origin_info_are_dropped_once_the_saved_paths_change() {
+    use craft_psd::descriptor::{Descriptor, UnicodeString, Value, VersionedDescriptor};
+    let square = |x: f64| photocraft_doc::Path::new(vec![photocraft_doc::Subpath::polygon(&[(x, 2.0), (x + 4.0, 2.0), (x + 4.0, 6.0), (x, 6.0)])]);
+    let pths = |names: &[&str]| {
+        let list =
+            names.iter().map(|n| Value::Descriptor(Descriptor::new("pathInfoClass").with("pathUnicodeName", Value::Text(UnicodeString::new(n))))).collect();
+        std::sync::Arc::new(VersionedDescriptor::new(Descriptor::new("pathsDataClass").with("pathList", Value::List(list))).to_bytes())
+    };
+    let origin = std::sync::Arc::new(VersionedDescriptor::new(Descriptor::new("null")).to_bytes());
+    let mut doc = document(16, 12);
+    doc.paths.push(photocraft_doc::NamedPath { name: "Path 1".into(), path: square(2.0), psd_raw: None });
+    let mut opened = crate::import("p.psd", &document_to_psd(&doc).unwrap().to_bytes().unwrap()).unwrap().document;
+    opened.metadata.psd_global_blocks.push((*b"8BIM", *b"pths", pths(&["Path 1"])));
+    opened.metadata.psd_resources.push((super::resources::ORIGIN_PATH_INFO, String::new(), origin));
+    let saved = |d: &Document| PsdFile::from_bytes(&crate::export(d, "x.psd", &crate::ExportOptions::default()).unwrap().bytes).unwrap();
+    let kept = |f: &PsdFile| (f.global_blocks.iter().any(|b| &b.key == b"pths"), f.resources.iter().any(|r| r.id == super::resources::ORIGIN_PATH_INFO));
+    let paths = |f: &PsdFile| f.resources.iter().filter(|r| crate::vector_map::SAVED_PATHS.contains(&r.id)).count();
+
+    let f = saved(&opened);
+    assert_eq!((kept(&f), paths(&f)), ((true, true), 1), "unchanged: both kept");
+
+    let mut drawn = opened.clone();
+    drawn.paths.push(photocraft_doc::NamedPath { name: "Path 2".into(), path: square(8.0), psd_raw: None });
+    let f = saved(&drawn);
+    assert_eq!((kept(&f), paths(&f)), ((false, false), 2), "a path drawn: both dropped, both paths written");
+
+    let mut edited = opened.clone();
+    edited.paths[0].path = square(3.0);
+    assert_eq!(kept(&saved(&edited)), (true, false), "a path reshaped: the names still match, its origin info doesn't");
+
+    let mut renamed = opened.clone();
+    renamed.paths[0].name = "Outline".into();
+    assert_eq!(kept(&saved(&renamed)), (false, false), "a path renamed");
+}
+
 /// A linked smart object whose path names a FIFO is not read (#8601): opening a FIFO for
 /// reading blocks until a writer appears, and a device such as `/dev/zero` never ends, so the
 /// export would hang or run out of memory. The export finishes and writes the layer as pixels,

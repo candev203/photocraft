@@ -185,6 +185,18 @@ impl PerspectiveMap {
         Some(PerspectiveMap { planes: maps })
     }
 
+    /// Whether the source point lies inside one of the planes (as laid out). Content outside
+    /// every plane follows the nearest plane's perspective, extended past its edges, so it can
+    /// land on top of another plane; [`warp_mesh_surface_layered`](crate::warp::warp_mesh_surface_layered)
+    /// draws it underneath, as Photoshop does (a dieline's glue tab beside a face doesn't cover
+    /// the face next to it).
+    pub fn covers(&self, x: f64, y: f64) -> bool {
+        self.planes.iter().any(|pm| {
+            let (u, v) = pm.src_inv.apply(x, y);
+            (-1e-9..=1.0 + 1e-9).contains(&u) && (-1e-9..=1.0 + 1e-9).contains(&v)
+        })
+    }
+
     /// The plane containing `p` (or the nearest one) and `p`'s plane coordinates.
     fn locate(&self, x: f64, y: f64) -> (usize, f64, f64) {
         let mut best = (0, f64::MAX, 0.0, 0.0);

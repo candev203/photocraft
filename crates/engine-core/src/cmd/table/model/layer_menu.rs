@@ -1,6 +1,6 @@
 use crate::cmd::{
     Adjustment, Color, ColorMode, CommandSpec, EngineError, Fill, Layer, LayerContent, LayerId, LayerMask, Result, Session, Value, adjustment_kind, arrange,
-    bad, cmyk_param, color_param, has_doc, has_layer, has_selection, json, layer_copy, layer_panel_option, layer_param, mask_new_layer, merge_group, move_mask,
+    bad, cmyk_param, color_param, has_doc, has_layer, has_pixel_or_channel, has_selection, json, layer_copy, layer_panel_option, layer_param, mask_new_layer, merge_group, move_mask,
     parse_blend, pixels, set_clipped, set_mask, set_mask_and_deselect,
 };
 use photocraft_color::BlendMode;
@@ -18,6 +18,24 @@ pub fn specs_after_gradient() -> Vec<CommandSpec> {
 /// New layers and groups, and grouping the selected layers.
 fn creation() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            "layer.removeBackgroundAI",
+            "Remove Background (AI)…",
+            ["Layer", "Matting"],
+            None,
+            r##"{"variant":"general|hr"="general","device":"auto|cpu"="auto"}"##,
+            has_pixel_or_channel,
+            |s, p| crate::matting_cmds::remove_background_ai(s, p)
+        ),
+        cmd!(
+            "layer.removeBackgroundAIHd",
+            "Remove Background (AI, HD)…",
+            ["Layer", "Matting"],
+            None,
+            r#"{"device":"auto|cpu"="auto"}"#,
+            has_pixel_or_channel,
+            |s, p| crate::matting_cmds::remove_background_ai_hd(s, p)
+        ),
         cmd!(
             "layer.new.layer",
             "Layer…",
@@ -151,7 +169,7 @@ fn deletion_and_selection() -> Vec<CommandSpec> {
             "Select Layer",
             [],
             None,
-            r##"{"layer":id|str|{"index":uint}|{"ordinal":"Trgt|Frwr|Bckw|Frnt|Back"} | "name":str,"occurrence":index?,"mode":"replace|toggle|range|add|remove"="replace"} | {"layers":[id,…]} (layers: exactly these selected, the last active; typed references use the recorded full layer stack; name occurrence: zero-based document walk order; required for duplicate names; toggle = ⌘-click, range = ⇧-click, remove = deselect it, keeping at least one)"##,
+            r##"{"layer":id|str|{"index":uint}|{"ordinal":"Trgt|Frwr|Bckw|Frnt|Back"} | "name":str,"occurrence":index?,"mode":"replace|toggle|range|add|remove"="replace"} (typed references use the recorded full layer stack; name occurrence: zero-based document walk order; required for duplicate names; toggle = ⌘-click, range = ⇧-click, remove = deselect it, keeping at least one)"##,
             has_doc,
             crate::layer_multi_cmds::select
         ),
@@ -187,7 +205,7 @@ fn order_and_clipping() -> Vec<CommandSpec> {
             "Create Clipping Mask",
             ["Layer"],
             Some("Cmd+Alt+G"),
-            r##"{"layer":id?} (no layer: every selected layer but the lowest clips to the layer below it)"##,
+            r##"{"layer":id?} (no layer: every selected layer clips to the layer below it, the lowest one too, unless nothing is below it)"##,
             has_layer,
             |s, p| set_clipped(s, p, true)
         ),
@@ -251,7 +269,7 @@ fn masks() -> Vec<CommandSpec> {
             "Move Layer Mask",
             [],
             None,
-            r##"{"layer":id? (the mask's layer, default active),"to":id|name (the layer or group it goes to; a recorded step names it),"toOccurrence":n? (which of several layers named `to`, in document order),"copy":bool=false (⌥-drag: a copy goes and the original stays),"replace":bool=false (replace a mask already there; otherwise refused)} → {layer,to,copy}"##,
+            r##"{"layer":id? (the mask's layer, default active),"from":id? (alias of `layer`, as layer.vectorMask.moveTo takes it),"to":id|name (the layer or group it goes to; a recorded step names it),"toOccurrence":n? (which of several layers named `to`, in document order),"copy":bool=false (⌥-drag: a copy goes and the original stays),"replace":bool=false (replace a mask already there; otherwise refused)} → {layer,to,copy}"##,
             has_layer,
             move_mask
         ),

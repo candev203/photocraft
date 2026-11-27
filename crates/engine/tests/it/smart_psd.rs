@@ -706,6 +706,55 @@ fn cs2_plld_only_warped_smart_object_stays_warped() {
     assert!(rerender(None) > 0.1, "an unwarped re-render would differ visibly");
 }
 
+#[test]
+fn modern_warped_smart_object_stays_warped() {
+    let mut s = session(8);
+    s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    let id = s.active().unwrap().active_layer.unwrap().0;
+    s.execute("edit.transform", json!({"layer": id, "matrix": [0.75, 0, 0, 0.75, 10, 4]})).unwrap();
+    s.execute("layer.smartObjects.warp", json!({"style": "wave", "bend": 60})).unwrap();
+    let doc = s.active().unwrap().doc.clone();
+    let (_, before) = smart(&doc);
+    assert!(before.warp.is_some());
+
+    let out = photocraft_io::export(&doc, "psd", &Default::default()).unwrap();
+    assert_eq!(structure_errors(&out.bytes), Vec::<String>::new());
+    let back = photocraft_io::import("modern.psd", &out.bytes).unwrap().document;
+    let (_bid, after) = smart(&back);
+    assert_eq!(after.warp, before.warp);
+}
+
+/// A document whose raw layer-plane estimate passes 2 GB but compresses to a fraction of that
+/// stays PSD when saved as `.psd` (#5285).
+#[test]
+fn mockup_export_stays_psd_under_size_limit() {
+    let mut s = Session::new();
+    let (w, h) = (4000, 3000);
+    s.execute("file.new", json!({"width": w, "height": h, "depth": 8})).unwrap();
+    // 45 layers with surfaces spanning the canvas (45 * 4000 * 3000 * 4 bytes > 2 GB raw estimate)
+    for i in 0..45 {
+        s.execute("layer.new.layer", json!({"name": format!("Layer {i}")})).unwrap();
+        s.edit("paint", |doc, active| {
+            let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+            let fmt = surf.format();
+            // write small regions so content_bounds is 0..w, 0..h
+            surf.write_region(Rect::new(0, 0, 1, 1), &photocraft_raster::from_rgba(&fmt, [0.5, 0.5, 0.5, 1.0]));
+            surf.write_region(Rect::new(w - 1, h - 1, w, h), &photocraft_raster::from_rgba(&fmt, [0.5, 0.5, 0.5, 1.0]));
+            Ok(())
+        })
+        .unwrap();
+    }
+    let doc = s.active().unwrap().doc.clone();
+    let out = photocraft_io::export(&doc, "mockup.psd", &Default::default()).unwrap();
+    let file = craft_psd::PsdFile::from_bytes(&out.bytes).unwrap();
+    assert_eq!(file.header.version, craft_psd::Version::Psd, "compressed size fits in PSD");
+    assert_eq!(structure_errors(&out.bytes), Vec::<String>::new());
+
+    let psb = photocraft_io::export(&doc, "mockup.psb", &Default::default()).unwrap();
+    let psb_file = craft_psd::PsdFile::from_bytes(&psb.bytes).unwrap();
+    assert_eq!(psb_file.header.version, craft_psd::Version::Psb, ".psb saves write PSB");
+}
+
 /// A CS2 `PlLd`-only smart object is saved as it was while nothing changed it, and with its
 /// current placement once it is moved: the old record was written back unchanged, so the save
 /// reopened at the old place (#2465).

@@ -240,15 +240,21 @@ impl B {
         v.lut = Some(w);
         self.push(v)
     }
-    fn finish(&mut self, a: In, b: Option<In>, invert: bool, contour: &Contour, times_shape: bool, out: usize) {
-        self.finish_lut(a, b, invert, contour_lut(contour), times_shape, out);
+    /// A shadow's last step: its contour, then the Noise speckle (`effects::noise`), then × the
+    /// shape when inner.
+    fn finish_shadow(&mut self, a: In, contour: &Contour, noise: f32, inner: bool) {
+        self.finish_lut(a, None, false, contour_lut(contour), inner, 0);
+        if let Some(s) = self.stages.last_mut() {
+            s.p1[0] = noise_amount(noise);
+        }
     }
     /// A glow's last step: its contour over the Range, then (centre-source inner glows) the
-    /// inverse, then × the shape when inner.
-    fn finish_glow(&mut self, a: In, lut: Option<Vec<f32>>, inner: bool, center: bool) {
+    /// inverse, then the Noise speckle, then × the shape when inner.
+    fn finish_glow(&mut self, a: In, lut: Option<Vec<f32>>, noise: f32, inner: bool, center: bool) {
         let mut s =
             stage(Kernel::MFinish, Some(a), None, [0.0, if center { 2.0 } else { 0.0 }, f32::from(u8::from(lut.is_some())), f32::from(u8::from(inner))], 0);
         s.lut = lut.map(Arc::new);
+        s.p1[0] = noise_amount(noise);
         if inner {
             s.s = Some(In::Shape);
         }
@@ -267,6 +273,11 @@ impl B {
         s.out = Some(out);
         self.stages.push(s);
     }
+}
+
+/// `effects::noise`'s amount as `fs_mfinish` takes it: 0 (none) unless finite and positive.
+fn noise_amount(amount: f32) -> f32 {
+    if amount.is_finite() && amount > 0.0 { amount } else { 0.0 }
 }
 
 /// Distance up to which a field must be exact for a band / dilation of width `w`
@@ -301,18 +312,31 @@ fn offset(angle: f32, distance: f32) -> (f32, f32) {
 /// The map program of one enabled effect (`build_maps`), without pattern sources.
 #[cfg(test)]
 pub(crate) fn program(e: &Effect, light: &GlobalLight, vector_shape: bool) -> MapProgram {
-    program_with(e, light, vector_shape, &[], (0.0, 0.0))
+    program_with(e, light, vector_shape, &[], (0.0, 0.0), None)
+}
+
+/// The stroke effect Stroke Emboss bevels: the layer's first enabled one (`build_maps`).
+pub(crate) fn top_stroke(layer: &Layer) -> Option<&photocraft_doc::StrokeFx> {
+    layer.effects.items.iter().filter(|e| e.enabled()).find_map(|e| if let Effect::Stroke(st) = e { Some(st) } else { None })
 }
 
 /// The map program of one enabled effect (`build_maps`); bevel textures tile `patterns` from
-/// `anchor` (`effects::TextureCtx`).
-pub(crate) fn program_with(e: &Effect, light: &GlobalLight, vector_shape: bool, patterns: &[Pattern], anchor: (f64, f64)) -> MapProgram {
+/// `anchor` (`effects::TextureCtx`). `stroke` is the layer's [`top_stroke`], which a Stroke
+/// Emboss shades.
+pub(crate) fn program_with(
+    e: &Effect,
+    light: &GlobalLight,
+    vector_shape: bool,
+    patterns: &[Pattern],
+    anchor: (f64, f64),
+    stroke: Option<&photocraft_doc::StrokeFx>,
+) -> MapProgram {
     let mut b = B { stages: Vec::new(), fields: Vec::new() };
     let maps = match e {
         Effect::DropShadow(s) | Effect::InnerShadow(s) => b.shadow(s, light, matches!(e, Effect::InnerShadow(_))),
         Effect::OuterGlow(g) | Effect::InnerGlow(g) => b.glow(g, matches!(e, Effect::InnerGlow(_))),
         Effect::Satin(s) => b.satin(s),
-        Effect::BevelEmboss(bv) => b.bevel(bv, light, patterns, anchor),
+        Effect::BevelEmboss(bv) => b.bevel(bv, light, patterns, anchor, stroke),
         Effect::Stroke(st) => b.stroke(st, vector_shape),
         Effect::ColorOverlay { .. } | Effect::GradientOverlay { .. } | Effect::PatternOverlay { .. } => return MapProgram::empty(),
     };

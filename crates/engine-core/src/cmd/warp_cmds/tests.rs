@@ -17,7 +17,7 @@ fn a_warp_box_holding_the_whole_layer_gives_what_compositing_over_the_cleared_la
         crate::transform_cmds::composite_over(&mut want, &warped);
         want.prune();
         let mut got = l.clone();
-        warp_layer(None, Locks::default(), &mut got, &w, rect, Interp::Bicubic, None, &Interrupt::NONE).unwrap();
+        warp_layer(None, Locks::default(), &mut got, &w, rect, Interp::Bicubic, None, &Frames::new(), &Interrupt::NONE).unwrap();
         let got = got.surface().unwrap();
         let b = want.content_bounds();
         assert_eq!(got.content_bounds(), b, "depth {depth}");
@@ -310,7 +310,7 @@ fn split_cuts_existing_sections_instead_of_replacing_the_grid() {
     let m = cut.mesh.unwrap();
     assert_eq!(m.us.len(), 3, "the cut at 0.25 replaces the vertical thirds: {:?}", m.us);
     assert!((m.us[1] - 0.25).abs() < 1e-6, "{:?}", m.us);
-    assert_eq!(m.vs, vec![0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]);
+    assert_eq!(m.vs, vec![0.0, 1.0], "the horizontal thirds stay guides");
     let grid = BezierMesh::identity(b, 3, 3);
     let cut = split_warp(&Warp::custom(grid.clone(), b), Some([45.0, 10.0]), Split::Vertical).unwrap();
     let m = cut.mesh.unwrap();
@@ -497,6 +497,188 @@ fn a_cancelled_warp_stops_in_a_selected_linked_mask() {
     let rect = Rect::new(10, 10, 20, 20);
     let w = Warp::preset(WarpStyle::Flag, 35.0, rect_f(rect));
     let ctl = Interrupt::cancel_only(&|| true);
-    let r = warp_layer(Some(&sel), Locks::default(), &mut l, &w, rect, Interp::Bicubic, None, &ctl);
+    let r = warp_layer(Some(&sel), Locks::default(), &mut l, &w, rect, Interp::Bicubic, None, &Frames::new(), &ctl);
     assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+}
+
+/// A mockup's design from a PSD: a smart object in perspective whose stored warp reaches past
+/// its source box, the placement framing the warp's mesh rather than the source (Photoshop's
+/// cylinder on a glass). Warp mode showed the source through its placement inside a box that was
+/// the source box's image, off the picture: the design shrank into a corner of the glass, and
+/// Enter moved it. The box is now where the warped picture is, the unwarped source stretched over
+/// it warps to the layer as it is, and an untouched commit keeps the stored warp.
+#[test]
+fn a_perspective_smart_object_warped_past_its_source_box_edits_in_place() {
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width": 240, "height": 180, "depth": 8})).unwrap();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    s.edit("paint", |doc, active| {
+        let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+        surf.fill_rect(Rect::new(30, 30, 180, 75), &[1.0, 0.0, 0.0, 1.0]);
+        surf.fill_rect(Rect::new(30, 75, 180, 120), &[0.0, 0.0, 1.0, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    let id = s.active().unwrap().active_layer.unwrap();
+    let quad = [[40.0, 20.0], [200.0, 32.0], [180.0, 160.0], [60.0, 150.0]];
+    s.execute("edit.transform", json!({"rect": [30, 30, 180, 120], "quad": quad})).unwrap();
+    // The stored warp: a bulging mesh over a frame 25, 15 px past the source box, the placement
+    // taking that frame (not the source box) onto the quad, as a PSD's does.
+    s.edit("warp past the source", |doc, _| {
+        let l = doc.layer_mut(id).unwrap();
+        let LayerContent::Smart(sm) = &mut l.content else { panic!("smart") };
+        let h = crate::smart_cmds::placement(sm);
+        let sb = h.inverse().map(|inv| bbox(quad.map(|p| hom_apply(&inv, p))).unwrap()).unwrap();
+        let (dx, dy) = (25.0, 15.0);
+        let mut mesh = BezierMesh::identity([sb[0] + dx, sb[1] + dy, sb[2] + dx, sb[3] + dy], 1, 1);
+        for i in [5, 6, 9, 10] {
+            mesh.points[i][1] -= 12.0;
+        }
+        sm.warp = Some(Warp::custom(mesh, sb));
+        let shift = Homography([1.0, 0.0, -dx, 0.0, 1.0, -dy, 0.0, 0.0, 1.0]);
+        crate::smart_cmds::transform_placement_projective(sm, &h.mul(&shift).mul(&h.inverse().unwrap()));
+        crate::smart_cmds::refresh(doc, id).map(|_| ())
+    })
+    .unwrap();
+    let doc = s.active().unwrap().doc.clone();
+    let layer = doc.layer(id).unwrap();
+    let LayerContent::Smart(sm) = &layer.content else { panic!("smart") };
+    let stored = sm.warp.clone().unwrap();
+    let shown = smart_warp_doc_space(layer).unwrap();
+    let b = shown.bounds;
+    assert!(b[0] >= 30.0 && b[1] >= 0.0 && b[2] <= 220.0 && b[3] <= 170.0, "the box is on the picture: {b:?}");
+    // What Warp mode draws: the unwarped source over the box, through the shown mesh.
+    let flat = unwarped_for_edit(sm).unwrap();
+    let flat_px = crate::smart_cmds::render(&doc, &flat).unwrap().unwrap();
+    let r = Rect::new(b[0].floor() as i32, b[1].floor() as i32, b[2].ceil() as i32, b[3].ceil() as i32);
+    let preview = photocraft_algo::warp::warp_mesh_surface(&flat_px, r, &|x, y| shown.map(x, y), Interp::Bilinear);
+    let want = layer.surface().unwrap();
+    let (mut off, mut n) = (0, 0);
+    for y in 0..180 {
+        for x in 0..240 {
+            let (a, w) = (preview.pixel(x, y), want.pixel(x, y));
+            if w[3] > 0.5 {
+                n += 1;
+            }
+            if (a[3] - w[3]).abs() > 0.5 || (w[3] > 0.5 && (0..3).any(|k| (a[k] - w[k]).abs() > 0.5)) {
+                off += 1;
+            }
+        }
+    }
+    // The mesh's control points go through the perspective, not its surface: a few edge pixels
+    // differ (about 4 %; through the placement it was a quarter of the picture).
+    assert!(n > 5000 && off * 100 < n * 10, "{off} of {n} pixels differ from the layer");
+    // Enter with the mesh untouched leaves the stored warp as it was.
+    s.execute("edit.transform.warp", json!({"layer": id.0, "rect": shown.bounds, "warp": shown})).unwrap();
+    let st = s.active().unwrap();
+    let LayerContent::Smart(after) = &st.doc.layer(id).unwrap().content else { panic!("smart") };
+    let after = after.warp.clone().unwrap();
+    let near = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    assert!(near(&after.bounds, &stored.bounds), "source box kept: {:?} vs {:?}", after.bounds, stored.bounds);
+    let (am, sm) = (after.mesh.unwrap(), stored.mesh.unwrap());
+    assert!(near(am.points.as_flattened(), sm.points.as_flattened()), "mesh kept");
+}
+
+/// A two-colour smart object (red over blue) placed in strong perspective, as a mockup's design
+/// on a lampshade: narrow at the top, wide at the bottom. The session and the layer.
+fn smart_in_perspective() -> (Session, LayerId) {
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width": 300, "height": 260, "depth": 8})).unwrap();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    s.edit("paint", |doc, active| {
+        let surf = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+        surf.fill_rect(Rect::new(40, 30, 260, 130), &[1.0, 0.0, 0.0, 1.0]);
+        surf.fill_rect(Rect::new(40, 130, 260, 230), &[0.0, 0.0, 1.0, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    let id = s.active().unwrap().active_layer.unwrap();
+    let quad = [[110.0, 30.0], [190.0, 30.0], [270.0, 230.0], [30.0, 230.0]];
+    s.execute("edit.transform", json!({"rect": [40, 30, 260, 230], "quad": quad})).unwrap();
+    (s, id)
+}
+
+/// Pixels of `got` that differ from `want` (alpha, or colour where `want` is opaque), and how
+/// many of `want`'s are opaque.
+fn differing(got: &Surface, want: &Surface, w: i32, h: i32) -> (usize, usize) {
+    let (mut off, mut n) = (0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = (got.pixel(x, y), want.pixel(x, y));
+            if b[3] > 0.5 {
+                n += 1;
+            }
+            if (a[3] - b[3]).abs() > 0.5 || (b[3] > 0.5 && (0..3).any(|k| (a[k] - b[k]).abs() > 0.5)) {
+                off += 1;
+            }
+        }
+    }
+    (off, n)
+}
+
+/// The first warp of a smart object in perspective lands where Warp mode showed it. It was stored
+/// over the box its frame's corners came from through the perspective, three times as wide as the
+/// source (the frame was bigger every time Warp opened), with the mesh spread over it: half the
+/// picture landed somewhere else than the preview. Now it is the warp seen through the placement,
+/// over the source's own box.
+#[test]
+fn the_first_warp_of_a_smart_object_in_perspective_commits_as_previewed() {
+    let (mut s, id) = smart_in_perspective();
+    let doc = s.active().unwrap().doc.clone();
+    let layer = doc.layer(id).unwrap();
+    // What Warp mode shows: the layer as it is, warped in the document.
+    let before = layer.surface().unwrap().clone();
+    let b = rect_f(warp_bounds(&doc, layer));
+    let mut mesh = BezierMesh::identity(b, 1, 1);
+    let base = mesh.points.clone();
+    mesh.pull(&base, 0.5, 0.8, [0.0, 25.0]);
+    let w = Warp::custom(mesh, b);
+    s.execute("edit.transform.warp", json!({"layer": id.0, "rect": b, "warp": w})).unwrap();
+    let r = Rect::new(b[0].floor() as i32, b[1].floor() as i32, b[2].ceil() as i32, b[3].ceil() as i32);
+    let preview = photocraft_algo::warp::warp_mesh_surface(&before, r, &|x, y| w.map(x, y), Interp::Bilinear);
+    let st = s.active().unwrap();
+    let l = st.doc.layer(id).unwrap();
+    let (off, n) = differing(l.surface().unwrap(), &preview, 300, 260);
+    assert!(n > 20_000 && off * 100 < n, "{off} of {n} pixels differ from the preview");
+    let LayerContent::Smart(sm) = &l.content else { panic!("smart") };
+    assert_eq!(sm.warp.as_ref().map(|w| w.bounds), crate::smart_cmds::source_box(&st.doc, sm), "stored over the source's own box");
+}
+
+/// A stored warp of a smart object in perspective (a mockup's cylinder on a lampshade), as Warp
+/// mode shows it and as Enter stores it back. Its control points sent through the perspective
+/// put the picture up to 50 px off, wider at the near end: a fifth of it differed from the layer.
+#[test]
+fn a_stored_warp_in_perspective_shows_and_commits_where_the_picture_is() {
+    let (mut s, id) = smart_in_perspective();
+    s.edit("cylinder", |doc, _| {
+        let LayerContent::Smart(sm) = &doc.layer(id).unwrap().content else { panic!("smart") };
+        let sbox = crate::smart_cmds::source_box(doc, sm).unwrap();
+        let LayerContent::Smart(sm) = &mut doc.layer_mut(id).unwrap().content else { panic!("smart") };
+        sm.warp = Warp::cylinder(&[sbox[0], sbox[3], sbox[2], sbox[1], 0.5, 0.5, 0.4], sbox);
+        crate::smart_cmds::refresh(doc, id).map(|_| ())
+    })
+    .unwrap();
+    let doc = s.active().unwrap().doc.clone();
+    let layer = doc.layer(id).unwrap();
+    let LayerContent::Smart(sm) = &layer.content else { panic!("smart") };
+    // What Warp mode draws: the unwarped source over the box, through the shown mesh.
+    let shown = smart_warp_doc_space(layer).unwrap();
+    let flat_px = crate::smart_cmds::render(&doc, &unwarped_for_edit(sm).unwrap()).unwrap().unwrap();
+    let b = shown.bounds;
+    let r = Rect::new(b[0].floor() as i32, b[1].floor() as i32, b[2].ceil() as i32, b[3].ceil() as i32);
+    let preview = photocraft_algo::warp::warp_mesh_surface(&flat_px, r, &|x, y| shown.map(x, y), Interp::Bilinear);
+    let (off, n) = differing(&preview, layer.surface().unwrap(), 300, 260);
+    assert!(n > 20_000 && off * 100 < n * 6, "shown: {off} of {n} pixels differ from the layer");
+    // Edited and committed: the layer is what the preview showed.
+    let mut edited = shown.clone();
+    let m = edited.mesh.as_mut().unwrap();
+    let base = m.points.clone();
+    m.pull(&base, 0.5, 0.5, [0.0, 10.0]);
+    let preview = photocraft_algo::warp::warp_mesh_surface(&flat_px, r, &|x, y| edited.map(x, y), Interp::Bilinear);
+    s.execute("edit.transform.warp", json!({"layer": id.0, "rect": b, "warp": edited})).unwrap();
+    let st = s.active().unwrap();
+    let (off, n) = differing(st.doc.layer(id).unwrap().surface().unwrap(), &preview, 300, 260);
+    assert!(off * 100 < n * 6, "committed: {off} of {n} pixels differ from the preview");
 }

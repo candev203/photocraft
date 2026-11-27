@@ -67,12 +67,56 @@ pub(crate) fn keep_imported_resource(doc: &Document, id: u16, data: &[u8]) -> bo
     if !crate::guides_map::keep_resource(doc, id, data) {
         return false;
     }
+    // Origin Path Info describes the saved paths the file was opened with.
+    if id == ORIGIN_PATH_INFO {
+        return saved_paths_as_opened(doc);
+    }
     // A preserved clipping-path resource is only valid while it names the current one.
     if id == crate::vector_map::CLIPPING_PATH {
         let raw_name = String::from_utf8_lossy(craft_psd::path::clipping_path_name(data).unwrap_or_default());
         return doc.clipping_path.as_ref().is_some_and(|c| c.name == raw_name);
     }
     true
+}
+
+/// Image resource 3000, Origin Path Info: Photoshop 27's per-path origin descriptors
+/// (`keyRootDescriptorList`), kept as read.
+pub(crate) const ORIGIN_PATH_INFO: u16 = 3000;
+
+/// The names a `pths` block lists (`pathsDataClass` › `pathList` › `pathUnicodeName`), in order;
+/// `None` when it can't be read.
+fn pths_names(data: &[u8]) -> Option<Vec<String>> {
+    use craft_psd::descriptor::{Value, VersionedDescriptor};
+    let d = VersionedDescriptor::parse_prefix(data).ok()?.0.descriptor;
+    let Some(Value::List(items)) = d.get("pathList") else { return None };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Descriptor(p) => match p.get("pathUnicodeName") {
+                Some(Value::Text(t)) => Some(t.to_string_lossy()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a kept global `pths` block still lists the document's saved paths: the same names in
+/// the same order. Photoshop 27.11 refuses a file whose `pths` lists fewer paths than its path
+/// resources ("Could not update smart object files because of a program error"): a path drawn
+/// or deleted after opening left the opened file's list behind. A block that can't be read is
+/// kept as before: there is no list to compare.
+pub(crate) fn keep_paths_block(doc: &Document, data: &[u8]) -> bool {
+    pths_names(data).is_none_or(|names| names.iter().map(String::as_str).eq(doc.paths.iter().map(|p| p.name.as_str())))
+}
+
+/// Whether the saved paths are exactly the ones the file was opened with: each still its imported
+/// resource, and a kept `pths` (if any) still names them all.
+fn saved_paths_as_opened(doc: &Document) -> bool {
+    let (w, h) = (doc.size.width, doc.size.height);
+    let unchanged = doc.paths.iter().all(|p| p.psd_raw.as_ref().is_some_and(|r| crate::vector_map::path_from_resource(r, w, h).as_ref() == Some(&p.path)));
+    let listed = doc.metadata.psd_global_blocks.iter().filter(|(_, key, _)| key == b"pths").all(|(_, _, data)| keep_paths_block(doc, data));
+    unchanged && listed
 }
 
 /// Find an explicit flatness edit relative to the last matching imported resource, once per

@@ -5,12 +5,9 @@
 //! Check Spelling is not implemented: it needs a word list per language, and no permissively
 //! licensed dictionary small enough to bundle (or a pure-Rust checker with one) was available.
 
-use crate::preset_store::PresetStoreExt;
-use crate::presets::PresetsExt;
-use crate::presets::presets_changed;
 use photocraft_color::{BlendMode, PixelFormat};
 use photocraft_doc::vector::Path;
-use photocraft_doc::{Document, Layer, LayerContent, LayerId};
+use photocraft_doc::{DocId, Document, Layer, LayerContent, LayerId};
 use photocraft_geom::Rect;
 use photocraft_raster::{Surface, from_rgba_into, to_rgba};
 use serde::{Deserialize, Serialize};
@@ -22,7 +19,65 @@ use crate::{EngineError, Result, Session};
 
 // ------------------------------------------------------------------ state
 
-pub use crate::state::{CustomShape, EditState, FadeSource, FadeTarget, FindCursor};
+/// What Edit › Fade would fade: the result of the last filter, adjustment or paint command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FadeSource {
+    pub doc: DocId,
+    /// Document revision right after the command, or after a later step that only showed or hid
+    /// other layers (#13805); any other change disables Fade.
+    pub revision: u64,
+    /// History id of the state before the command, which Fade blends back towards. Steps that only
+    /// showed or hid other layers can sit between that state and the current one.
+    pub before: Option<u64>,
+    pub target: FadeTarget,
+    pub label: String,
+}
+
+/// What the faded command changed, and so what Fade blends back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FadeTarget {
+    /// A layer's pixels.
+    Pixels(LayerId),
+    /// A layer's layer mask.
+    Mask(LayerId),
+    /// An alpha or spot channel (index into [`Document::channels`]).
+    Channel(usize),
+    /// The Quick Mask.
+    QuickMask,
+}
+
+/// A custom shape (Edit › Define Custom Shape), usable by the Custom Shape tool.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomShape {
+    pub name: String,
+    pub path: Path,
+}
+
+/// Remembered Find and Replace Text match (or collapsed cursor after a replacement) and the
+/// search query it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindCursor {
+    pub layer: LayerId,
+    pub start: usize,
+    pub end: usize,
+    pub find: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub forward: bool,
+    pub all_layers: bool,
+}
+
+/// Edit-menu state kept by the session.
+#[derive(Clone, Debug, Default)]
+pub struct EditState {
+    pub fade: Option<FadeSource>,
+    /// Custom shape library (the vector tools read it).
+    pub custom_shapes: Vec<CustomShape>,
+    /// Find and Replace Text position and the query it belongs to.
+    pub find_cursor: Option<FindCursor>,
+    /// First layer visited in the current Find Next round (so wrapping stops before it).
+    pub find_start: Option<LayerId>,
+}
 
 /// Commands whose result Edit › Fade can blend back against the previous state.
 fn fadeable(id: &str) -> bool {
@@ -140,7 +195,7 @@ fn always(_: &Session) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn pixel_layer(s: &Session) -> std::result::Result<LayerId, String> {
+pub(crate) fn pixel_layer(s: &Session) -> std::result::Result<LayerId, String> {
     let d = s.active().ok_or("no document open")?;
     let id = d.active_layer.ok_or("no active layer")?;
     pixel_layer_id(s, id)
@@ -160,7 +215,7 @@ fn pixel_layer_id(s: &Session, id: LayerId) -> std::result::Result<LayerId, Stri
     Ok(id)
 }
 
-fn writable_surface(doc: &mut Document, id: LayerId) -> Result<&mut Surface> {
+pub(crate) fn writable_surface(doc: &mut Document, id: LayerId) -> Result<&mut Surface> {
     let locks = doc.effective_locks(id);
     let l = doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?;
     if locks.all || locks.pixels {
@@ -214,7 +269,7 @@ fn export_import(s: &mut Session, p: &Value) -> Result<Value> {
                 custom_shapes: if want("customShapes") { s.edit_state.custom_shapes.clone() } else { Vec::new() },
                 tool_presets: if want("tools") {
                     let builtins = crate::presets::tools::builtin();
-                    s.presets().tool_presets.iter().filter(|preset| bool_or(p, "includeBuiltins", false) || !builtins.contains(preset)).cloned().collect()
+                    s.presets.tool_presets.iter().filter(|preset| bool_or(p, "includeBuiltins", false) || !builtins.contains(preset)).cloned().collect()
                 } else {
                     Vec::new()
                 },
@@ -232,7 +287,7 @@ fn export_import(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, format!("not a preset file (format `{}`)", file.format)));
             }
             // Validate the whole tool import before changing any preset library.
-            let mut tools = s.presets().tool_presets.clone();
+            let mut tools = s.presets.tool_presets.clone();
             let nt = if want("tools") { file.tool_presets.len() } else { 0 };
             if nt > crate::presets::tools::MAX_PRESETS {
                 return Err(bad(cmd, "too many tool presets"));
@@ -279,8 +334,8 @@ fn export_import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             if want("tools") {
-                s.presets_mut().tool_presets = tools;
-                presets_changed(s);
+                s.presets.tool_presets = tools;
+                s.presets_changed();
             }
             Ok(json!({"brushes": nb, "customShapes": ns, "tools": nt}))
         }
@@ -303,9 +358,10 @@ mod find_replace;
 mod presets;
 mod purge;
 
+pub(crate) use content_aware::can_caf;
 pub(crate) use content_aware::channel_mask;
 pub use content_aware::{CafPlan, FillEdit, MAX_CAF_EDITS, MAX_CAF_POINTS, SelOp, content_aware_plan, content_aware_plan_with};
-use content_aware::{can_caf, content_aware_fill, delete_and_fill};
+use content_aware::{content_aware_fill, delete_and_fill};
 pub use content_aware_scale::ContentAwareScalePreview;
 use content_aware_scale::content_aware_scale;
 pub use fade::{FadePreview, fade_preview, fade_surface};

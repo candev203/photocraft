@@ -7,13 +7,16 @@
 //! track the physical barrel button state and which end of the pen is in use: `WH_GETMESSAGE` for
 //! the posted ones (`WM_POINTERDOWN`, `WM_POINTERUPDATE`, `WM_POINTERUP`) and `WH_CALLWNDPROC` for
 //! `WM_POINTERENTER` and `WM_POINTERLEAVE`, which Windows documents as sent to the window, so the
-//! queue hook alone may never see the pen arrive or leave.
+//! queue hook alone may never see the pen arrive or leave. `WH_GETMESSAGE` also reads `WM_KEYDOWN`
+//! to tell the numeric keypad's Enter from the main one (winit reports both as `Enter`; Photoshop
+//! commits text with the keypad's).
 
 #![allow(unsafe_code, clippy::upper_case_acronyms)]
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 static BARREL_DOWN: AtomicBool = AtomicBool::new(false);
+static NUMPAD_ENTER: AtomicBool = AtomicBool::new(false);
 
 /// The pointer id of the pen last seen, or [`NO_PEN`]. Ids come from a 16-bit field, so
 /// `u32::MAX` is never one.
@@ -25,6 +28,10 @@ static PEN_END: AtomicU8 = AtomicU8::new(0);
 
 /// The pen end of the last contact [`take_pen_end`] has not read yet, as [`encode_end`] stores it.
 static CONTACT_END: AtomicU8 = AtomicU8::new(0);
+/// Where the pen was on the screen at its last pointer message (`ptPixelLocation`, physical
+/// pixels), [`pack_px`]ed, or [`NO_PX`]. Read by [`pen_screen_px`].
+static PEN_PX: AtomicU64 = AtomicU64::new(NO_PX);
+const NO_PX: u64 = u64::MAX;
 
 fn encode_end(end: Option<bool>) -> u8 {
     match end {
@@ -123,6 +130,16 @@ pub const WM_POINTERDOWN: u32 = 0x0246;
 pub const WM_POINTERUP: u32 = 0x0247;
 /// `WM_POINTERLEAVE` (winuser.h).
 pub const WM_POINTERLEAVE: u32 = 0x024A;
+const WM_KEYDOWN: u32 = 0x0100;
+const VK_RETURN: usize = 0x0D;
+
+/// `KF_EXTENDED` (bit 24 of a key message's `lParam`): on `VK_RETURN`, the numeric keypad's Enter.
+const EXTENDED_KEY: isize = 1 << 24;
+
+/// Pure decode of whether a `WM_KEYDOWN` of `VK_RETURN` came from the numeric keypad.
+pub fn is_numpad_enter(l_param: isize) -> bool {
+    l_param & EXTENDED_KEY != 0
+}
 
 /// `PEN_FLAG_BARREL` (winuser.h): the barrel button of the pen is pressed.
 pub const PEN_FLAG_BARREL: u32 = 0x00000001;
@@ -213,9 +230,13 @@ pub fn handle_pointer_message(message: u32, w_param: usize, pen_flags: impl FnOn
     PEN_END.store(encode_end(next.end), Ordering::Relaxed);
     PEN_ID.store(next.pen_id.unwrap_or(NO_PEN), Ordering::Relaxed);
     CONTACT_END.store(encode_end(next.contact), Ordering::Relaxed);
+    if next.pen_id.is_none() {
+        PEN_PX.store(NO_PX, Ordering::Relaxed);
+    }
 }
 
-/// `GetPointerPenInfo`'s pen flags for a pointer (`None`: not a pen).
+/// `GetPointerPenInfo`'s pen flags for a pointer (`None`: not a pen). It also keeps where the pen
+/// is on the screen ([`pen_screen_px`]).
 fn read_pen_flags(pointer_id: u32) -> Option<u32> {
     // SAFETY: `info` is a stack-allocated buffer initialized to zero that outlives the call, and
     // `pointer_id` comes from a WM_POINTER message; an unknown id makes the call fail, not crash.
@@ -223,7 +244,25 @@ fn read_pen_flags(pointer_id: u32) -> Option<u32> {
         let mut info: POINTER_PEN_INFO = std::mem::zeroed();
         (GetPointerPenInfo(pointer_id, &mut info) != 0).then_some(info)
     }?;
+    let at = &info.pointer_info.pt_pixel_location;
+    PEN_PX.store(pack_px(at.x, at.y), Ordering::Relaxed);
     Some(info.pen_flags)
+}
+
+fn pack_px(x: i32, y: i32) -> u64 {
+    (u64::from(x as u32) << 32) | u64::from(y as u32)
+}
+
+fn unpack_px(v: u64) -> Option<(i32, i32)> {
+    (v != NO_PX).then_some(((v >> 32) as u32 as i32, v as u32 as i32))
+}
+
+/// Where the pen in range is on the screen, in physical pixels, as of its last pointer message;
+/// `None` with no pen in range. Unlike a window-relative position it doesn't depend on where the
+/// window is, so the title bar can move the window after the pen (#7967) while Windows is still
+/// moving it (winit moves windows asynchronously). The system cursor doesn't follow every pen.
+pub fn pen_screen_px() -> Option<(i32, i32)> {
+    PEN_ID.load(Ordering::Relaxed).ne(&NO_PEN).then(|| unpack_px(PEN_PX.load(Ordering::Relaxed))).flatten()
 }
 
 /// `WH_GETMESSAGE`: the posted pointer messages, as the UI thread takes them from its queue.
@@ -236,6 +275,9 @@ unsafe extern "system" fn get_msg_proc(code: i32, w_param: usize, l_param: isize
         // messages (and ignores everything else) to clear a pen that left the tablet.
         crate::wintab::on_message(msg.message, msg.w_param, msg.l_param);
         handle_pointer_message(msg.message, msg.w_param, read_pen_flags);
+        if msg.message == WM_KEYDOWN && msg.w_param == VK_RETURN {
+            NUMPAD_ENTER.store(is_numpad_enter(msg.l_param), Ordering::Relaxed);
+        }
     }
     // SAFETY: CallNextHookEx passes the parameters down the hook chain. MSDN notes the first
     // parameter is ignored and can be null.
@@ -313,12 +355,20 @@ impl Drop for Monitor {
         PEN_END.store(encode_end(None), Ordering::Relaxed);
         PEN_ID.store(NO_PEN, Ordering::Relaxed);
         CONTACT_END.store(encode_end(None), Ordering::Relaxed);
+        PEN_PX.store(NO_PX, Ordering::Relaxed);
     }
 }
 
 /// Returns true if the stylus barrel button is physically pressed.
 pub fn is_barrel_button_down() -> bool {
     BARREL_DOWN.load(Ordering::Relaxed)
+}
+
+/// Returns true if the last Enter key pressed was the numeric keypad's. The hook sees each key
+/// message before winit turns it into the `Enter` key event the UI reads, so the UI reading this
+/// for that event gets that press.
+pub fn last_enter_was_numpad() -> bool {
+    NUMPAD_ENTER.load(Ordering::Relaxed)
 }
 
 /// Which end of the pen is in use: `Some(true)` for the eraser end, `Some(false)` for the tip,
@@ -338,8 +388,25 @@ pub fn take_pen_end() -> Option<bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn numpad_enter_is_the_extended_return_key() {
+        // Main Enter: scan code 0x1C, repeat count 1. The keypad's sets the extended-key bit.
+        assert!(!is_numpad_enter(0x001C_0001));
+        assert!(is_numpad_enter(0x011C_0001));
+        // A repeat (previous-state bit 30) changes nothing.
+        assert!(is_numpad_enter(0x411C_0001));
+    }
+
     const POINTER_FLAG_INCONTACT: u32 = 0x0004;
     const POINTER_FLAG_FIRSTBUTTON: u32 = 0x0010;
+
+    #[test]
+    fn pen_screen_positions_round_trip_left_of_and_above_the_primary_monitor() {
+        for (x, y) in [(0, 0), (1140, 214), (-2400, -300), (i32::MAX, i32::MIN)] {
+            assert_eq!(unpack_px(pack_px(x, y)), Some((x, y)));
+        }
+        assert_eq!(unpack_px(NO_PX), None);
+    }
 
     #[test]
     fn plain_pen_contact_is_not_treated_as_barrel() {

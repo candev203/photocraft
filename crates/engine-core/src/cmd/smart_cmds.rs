@@ -38,7 +38,14 @@ use crate::commands::{CommandSpec, layer_param, parse_blend};
 use crate::jobs::JobCtx;
 use crate::{EngineError, Result, Session};
 
-pub use crate::state::SmartLink;
+/// An open Edit Contents document and the shared contents it updates when saved or closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmartLink {
+    pub child: DocId,
+    pub parent: DocId,
+    pub layer: LayerId,
+    pub contents_id: SmartContentsId,
+}
 
 /// PSD placed-layer keys that describe the smart object's source; stale once we change it.
 const PLACED_KEYS: [&[u8; 4]; 3] = [b"SoLd", b"PlLd", b"SoLE"];
@@ -166,13 +173,6 @@ fn not_smart(s: &Session) -> std::result::Result<(), String> {
     if active_smart(s).is_ok() { Err("the layer is already a smart object".into()) } else { Ok(()) }
 }
 
-/// Convert to Smart Object: refused only when the single targeted layer is already a smart
-/// object. A multi-layer selection can still be combined (nesting any smart object in it).
-fn convertible_to_smart(s: &Session) -> std::result::Result<(), String> {
-    convertible(s)?;
-    if crate::layer_multi_cmds::selected(s).len() <= 1 { not_smart(s) } else { Ok(()) }
-}
-
 macro_rules! spec {
     ($id:literal, $label:literal, $menu:expr, $params:literal, $en:expr, $run:expr) => {
         CommandSpec { id: $id, label: $label, menu: $menu, shortcut: None, params: $params, enabled: $en, run: $run, journal: true }
@@ -186,22 +186,27 @@ mod rendering;
 mod source;
 
 pub(crate) use contents::on_close;
-pub use contents::{commit_child, contents_of, replace_contents_bytes, replace_contents_from_bytes};
+pub use contents::{commit_child, contents_of, discard_child, replace_contents_bytes, replace_contents_from_bytes};
 use contents::{edit_contents, export_contents, is_smart_child, path_param, replace_contents, set_source, update_all};
 use filters::smart_mut;
 pub(crate) use filters::{add_smart_filter, add_smart_filter_in, filter_mask_paintable, filter_mask_surface, refresh_after_filter_mask_edit};
 use filters::{blending_options, delete_filter, edit_filters, move_filter, set_filter_params, set_filter_visible, smart, transfer_filters};
 pub(crate) use placing::detach_psd;
-pub(crate) use placing::{affine_homography, set_placement, shift_smart, transform_placement};
+pub(crate) use placing::transform_placement_projective;
+pub(crate) use placing::{affine_homography, shift_smart, transform_placement};
 use placing::{convert, reset_transform, shift_layer, via_copy};
 pub use placing::{layer_to_smart, layers_to_smart, placement};
+#[cfg(test)]
+use rendering::BOX_CACHE;
 use rendering::refresh_or_fail;
 #[cfg(test)]
 pub(crate) use rendering::{DISPLAY_NATIVE_HASH_BYTES, WARNING_SOURCE_DECODES, WARNING_SOURCE_LIMIT};
 #[cfg(test)]
 use rendering::{NativeDigests, blend_surfaces, place, render_in};
 pub(crate) use rendering::{WarningRenderSources, render_with_warnings, render_with_warnings_using, source_box};
-pub use rendering::{apply_smart_filters, purge_stack_cache, refresh, refresh_layer, render, render_below_filter, stack_cache_bytes, stack_image};
+pub use rendering::{
+    apply_smart_filters, purge_stack_cache, refresh, refresh_layer, render, render_below_filter, stack_cache_bytes, stack_image, warm_source_boxes,
+};
 #[cfg(test)]
 use source::svg_source_image_in;
 pub use source::{SourceImage, purge_source_cache, source_bytes, source_cache_bytes, source_decode_count, source_image, svg_source_image};
@@ -217,8 +222,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "layer.smartObjects.convertToSmartObject",
             "Convert to Smart Object",
             SO,
-            r##"{"layer":id?} (default: combine selected layers)"##,
-            convertible_to_smart,
+            r##"{"layer":id?} (default: combine selected layers; a smart object nests inside a new one)"##,
+            convertible,
             convert
         ),
         spec!(

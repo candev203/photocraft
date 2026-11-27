@@ -136,10 +136,23 @@ pub fn parse_sold(data: &[u8]) -> Option<Placed> {
     let (idnt, transform) = crate::blocks::parse_smart(b"SoLd", data);
     let placed = text_of(&d, "placed").unwrap_or_default();
     let mut stack = get_desc(&d, "filterFX").map(filter_stack);
+    // Perspective Warp planes follow the placement from where they were applied to `Trnf`.
+    if let (Some(st), Some(trnf)) = (stack.as_mut(), trnf_corners(&d)) {
+        perspective_warp::follow_placement(&mut st.filters, trnf);
+    }
     if let Some(stack) = &mut stack {
         drop_moved_puppet_meshes(stack, &d);
     }
     Some(Placed { descriptor: d, idnt, placed, transform, stack })
+}
+
+/// A placed-layer descriptor's `Trnf` corners (top-left, top-right, bottom-right, bottom-left of
+/// the source frame, as placed).
+fn trnf_corners(d: &Descriptor) -> Option<[[f64; 2]; 4]> {
+    let Some(Value::List(q)) = d.get("Trnf") else { return None };
+    let n: Vec<f64> = q.iter().map(|v| num(Some(v)).filter(|v| v.is_finite())).collect::<Option<_>>()?;
+    let [x0, y0, x1, y1, x2, y2, x3, y3] = n.as_slice() else { return None };
+    Some([[*x0, *y0], [*x1, *y1], [*x2, *y2], [*x3, *y3]])
 }
 
 /// A Puppet Warp's stored mesh sits where the layer was when it was built (document pixels); one

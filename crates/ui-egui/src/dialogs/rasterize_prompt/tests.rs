@@ -1,17 +1,13 @@
-use craft::ui::dialog::{DialogId, StackDialog as _};
-use craft::ui::patterns::form_dialogs::HostedParamDialog;
 use egui::Modifiers;
 use photocraft_doc::LayerContent;
 use serde_json::json;
 
 use super::*;
-use crate::canvas::testing::{ToolEvent, tool_event};
+use crate::canvas::{ToolEvent, tool_event};
 
 /// A document whose active layer is a `kind` layer over a white Background.
-pub(super) fn app_with(kind: Kind) -> Box<PhotocraftApp> {
+pub(super) fn app_with(kind: Kind) -> PhotocraftApp {
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
-    // Strokes and filters finish in the pass that asks for them, so the history counts are settled at once.
-    app.background_jobs = false;
     app.run("file.new", json!({"width": 120, "height": 80})).unwrap();
     match kind {
         Kind::Type => app.run("type.create", json!({"x": 10, "y": 40, "text": "Hello"})).map(|_| ()),
@@ -46,35 +42,8 @@ pub(super) fn click(app: &mut PhotocraftApp, x: f64, y: f64) {
     tool_event(app, ToolEvent::Up { x, y }, Modifiers::NONE);
 }
 
-/// The open rasterize prompt.
-pub(super) fn prompt(app: &PhotocraftApp) -> Option<DialogId> {
-    alerts::prompt_tagged::<Rasterize>(app)
-}
-
-/// Answers the open prompt `id` with its default button, as `ui.dialog.confirm` does: the answer
-/// acts inside the call.
-pub(super) fn answer(app: &mut PhotocraftApp, id: DialogId) {
-    let ctx = app.ctx().clone();
-    crate::dialogs::confirm(app, &ctx, id).unwrap();
-}
-
-/// Picks `choice` ("proceed", "alternate", "cancel") on the prompt `id`; the error says the prompt has
-/// no such button.
-pub(super) fn choose(app: &mut PhotocraftApp, id: DialogId, choice: &str) -> Result<(), String> {
-    let ctx = app.ctx().clone();
-    app.framework.dialogs.set_json_field(&ctx, id, "choice", json!(choice))
-}
-
-/// The open parameter dialog of `filter`.
-pub(super) fn filter_dialog(app: &PhotocraftApp, filter: &str) -> Option<DialogId> {
-    app.framework.dialogs.get::<HostedParamDialog>().filter(|d| d.key() == Some(filter)).map(|d| d.id())
-}
-
-pub(super) const BLUR: &str = "filter.blur.gaussianBlur";
-
-pub(super) fn menu(app: &mut PhotocraftApp, id: &str) -> Result<serde_json::Value, String> {
-    let ctx = app.ctx().clone();
-    crate::menus::invoke(app, &ctx, id, json!({}))
+pub(super) fn prompt(app: &PhotocraftApp) -> Option<&crate::state::Dialog> {
+    app.ui.dialogs.iter().find(|d| owns(&d.fields))
 }
 
 /// #8806: OK on the prompt rasterizes and adds one history state; the held click is not
@@ -87,9 +56,12 @@ fn ok_rasterizes_without_replaying_the_click() {
             app.ui.tool = tool;
             let before = past(&app);
             click(&mut app, 30.0, 20.0);
-            let id = prompt(&app).unwrap_or_else(|| panic!("{kind:?}/{tool:?}: no prompt"));
+            let d = prompt(&app).unwrap_or_else(|| panic!("{kind:?}/{tool:?}: no prompt"));
+            assert_eq!(d.fields["message"], json!(kind.message()));
             assert_eq!(past(&app), before, "nothing happens until the answer");
-            answer(&mut app, id);
+            let id = d.id;
+            let r = crate::dialogs::confirm(&mut app, id).unwrap();
+            assert!(r.get("rasterized").is_some());
             assert_eq!(active_content(&app), "Pixel");
             assert_eq!(past(&app), before + 1, "{kind:?}/{tool:?}: rasterize only, the held click is not replayed");
             // The held click left no paint; the next click paints.
@@ -123,13 +95,11 @@ fn cancel_does_nothing() {
     app.ui.tool = Tool::Brush;
     let before = (past(&app), app.session.active().unwrap().doc.clone());
     click(&mut app, 30.0, 20.0);
-    let id = prompt(&app).unwrap();
+    let id = prompt(&app).unwrap().id;
     // A second press while it is up doesn't stack another prompt.
     click(&mut app, 40.0, 20.0);
-    assert_eq!(app.framework.dialogs.open_dialogs().len(), 1);
-    let ctx = app.ctx().clone();
-    crate::dialogs::cancel(&mut app, &ctx, id).unwrap();
-    assert!(prompt(&app).is_none());
+    assert_eq!(app.ui.dialogs.len(), 1);
+    app.ui.close_dialog(id).unwrap();
     assert_eq!(past(&app), before.0);
     assert!(std::sync::Arc::ptr_eq(&app.session.active().unwrap().doc, &before.1) || *app.session.active().unwrap().doc == *before.1);
     assert_eq!(active_content(&app), "Type");
@@ -138,28 +108,22 @@ fn cancel_does_nothing() {
 #[test]
 fn only_pixel_painting_asks() {
     let mut app = app_with(Kind::Type);
-    let ctx = app.ctx().clone();
     for tool in [Tool::Move, Tool::RectMarquee, Tool::Eyedropper, Tool::Hand, Tool::Type] {
         app.ui.tool = tool;
         click(&mut app, 30.0, 20.0);
         assert!(prompt(&app).is_none(), "{tool:?} must not ask");
         app.ui.text_edit = None;
     }
-    for tool in [Tool::Eraser, Tool::PaintBucket, Tool::Smudge] {
+    for tool in [Tool::Eraser, Tool::CloneStamp, Tool::PaintBucket, Tool::Smudge] {
         app.ui.tool = tool;
         click(&mut app, 30.0, 20.0);
-        let id = prompt(&app).unwrap_or_else(|| panic!("{tool:?} asks"));
-        assert!(app.framework.dialogs.cancel_by_id(&ctx, id));
+        let id = prompt(&app).unwrap_or_else(|| panic!("{tool:?} asks")).id;
+        app.ui.close_dialog(id);
     }
     // ⌥-click with the Clone Stamp sets the source.
     app.ui.tool = Tool::CloneStamp;
     tool_event(&mut app, ToolEvent::Down { x: 30.0, y: 20.0, pressure: 1.0 }, Modifiers::ALT);
-    tool_event(&mut app, ToolEvent::Up { x: 30.0, y: 20.0 }, Modifiers::ALT);
     assert!(prompt(&app).is_none());
-    // With a source set, a plain click paints, so it asks.
-    click(&mut app, 30.0, 20.0);
-    let id = prompt(&app).expect("the Clone Stamp with a source asks");
-    assert!(app.framework.dialogs.cancel_by_id(&ctx, id));
     // Painting the layer's mask needs no rasterizing.
     app.run("layer.layerMask.revealAll", json!({})).unwrap();
     app.ui.mask_target = true;
@@ -169,44 +133,65 @@ fn only_pixel_painting_asks() {
     assert!(app.session.active().unwrap().doc.layers.iter().any(|l| matches!(l.content, LayerContent::Text(_))));
 }
 
-/// A prompt whose layer was rasterized meanwhile reports the error instead of panicking.
+/// A prompt with missing, stale or malformed fields returns an error instead of panicking; a
+/// bad tool or point still just rasterizes.
 #[test]
-fn a_stale_prompt_fails_gracefully() {
+fn a_stale_or_bad_prompt_fails_gracefully() {
     let mut app = app_with(Kind::Type);
     app.ui.tool = Tool::Brush;
     click(&mut app, 30.0, 20.0);
-    let id = prompt(&app).unwrap();
+    let id = prompt(&app).unwrap().id;
+    // The layer was rasterized elsewhere meanwhile: OK reports the error, nothing panics.
     app.run("layer.rasterize.type", json!({})).unwrap();
-    let before = past(&app);
-    answer(&mut app, id);
-    assert!(app.ui.status_error, "OK reports why nothing happened: {}", app.ui.status);
-    assert_eq!(past(&app), before);
+    assert!(crate::dialogs::confirm(&mut app, id).is_err());
+    // Garbage fields.
+    for f in [json!({"__rasterize": "plaid", "layer": 1}), json!({"__rasterize": "type"}), json!({"__rasterize": "type", "layer": u64::MAX})] {
+        let id = app.ui.open_dialog(crate::state::DialogKind::Command, f.as_object().unwrap().clone());
+        assert!(crate::dialogs::confirm(&mut app, id).is_err(), "{f}");
+    }
+    // A bad tool or point still just rasterizes.
+    let mut app = app_with(Kind::Fill);
+    let layer = app.session.active().unwrap().active_layer.unwrap();
+    let id = open(&mut app, Kind::Fill, layer, Tool::Brush, [f64::NAN, 1.0, 1.0]);
+    app.ui.dialog_mut(id).unwrap().fields.insert("tool".into(), json!("no such tool"));
+    let r = crate::dialogs::confirm(&mut app, id).unwrap();
+    assert!(r.get("rasterized").is_some());
+    assert_eq!(active_content(&app), "Pixel");
 }
 
 #[test]
 fn the_control_channel_sees_and_confirms_the_prompt() {
     let mut app = app_with(Kind::Shape);
-    let ctx = crate::canvas::testing::ctx(&app);
+    let ctx = egui::Context::default();
     app.ui.tool = Tool::Pencil;
-    // The canvas shows once before a pointer event can be mapped onto the document.
-    crate::canvas::testing::frame(&mut app);
     let call = |app: &mut PhotocraftApp, method: &str, params: serde_json::Value| {
         let (req, _rx) = crate::control::ControlRequest::new(method, params);
         match crate::control::handle(app, &ctx, &req) {
-            crate::control::Reply::Done(v) => v,
+            crate::control::Outcome::Done(v) => v,
             _ => panic!("deferred"),
         }
     };
     call(&mut app, "ui.pointer", json!({"events": [{"kind": "down", "x": 30, "y": 20}, {"kind": "up", "x": 30, "y": 20}]}));
-    // `ui.pointer` queues its events for the tool host: the passes that take them come after the call.
-    for _ in 0..8 {
-        crate::canvas::testing::frame(&mut app);
-    }
-    let listed = call(&mut app, "ui.inspect", json!({}))["result"]["dialogs"][0]["id"].clone();
-    assert!(!listed.is_null(), "ui.inspect lists the prompt");
-    let r = call(&mut app, "ui.dialog.confirm", json!({"dialog": listed}));
+    let id = prompt(&app).map(|d| d.id).expect("prompt");
+    let r = call(&mut app, "ui.dialog.confirm", json!({"dialog": id}));
     assert_eq!(r["ok"], json!(true), "{r}");
     assert_eq!(active_content(&app), "Pixel");
+}
+
+pub(super) const BLUR: &str = "filter.blur.gaussianBlur";
+
+pub(super) fn menu(app: &mut PhotocraftApp, id: &str) -> Result<serde_json::Value, String> {
+    crate::menus::invoke(app, &egui::Context::default(), id, json!({}))
+}
+
+/// Answers the filter prompt, then the frame runs the queued filter.
+pub(super) fn answer(app: &mut PhotocraftApp, id: u64) {
+    crate::dialogs::confirm(app, id).unwrap();
+    run_pending(app, &egui::Context::default());
+}
+
+fn filter_dialog(app: &PhotocraftApp) -> Option<u64> {
+    app.ui.dialogs.iter().find(|d| d.fields.get("__command") == Some(&json!(BLUR)) && !owns(&d.fields)).map(|d| d.id)
 }
 
 /// #4303: Filter › Gaussian Blur… on a type layer is live and asks to rasterize first.
@@ -217,15 +202,16 @@ fn a_filter_on_a_type_layer_asks_then_opens_on_the_rasterized_layer() {
     assert!(crate::menus::is_enabled(&app, BLUR));
     let before = past(&app);
     menu(&mut app, BLUR).unwrap();
-    let id = prompt(&app).expect("the prompt");
-    assert_eq!(alerts::prompt_tag::<Rasterize>(&app).map(|tag| tag.kind), Some(Kind::Type));
-    assert!(filter_dialog(&app, BLUR).is_none(), "the filter waits for the answer");
+    let d = prompt(&app).expect("the prompt");
+    assert_eq!(d.fields["message"], json!(Kind::Type.message()));
+    assert!(filter_dialog(&app).is_none(), "the filter waits for the answer");
     assert_eq!((past(&app), active_content(&app)), (before, "Type"));
+    let id = d.id;
     answer(&mut app, id);
     assert_eq!(active_content(&app), "Pixel");
     assert_eq!(past(&app), before + 1);
-    let blur = filter_dialog(&app, BLUR).expect("Gaussian Blur opens on the rasterized layer");
-    answer(&mut app, blur);
+    let blur = filter_dialog(&app).expect("Gaussian Blur opens on the rasterized layer");
+    crate::dialogs::confirm(&mut app, blur).unwrap();
     assert_eq!(past(&app), before + 2, "rasterize, then blur");
     assert_eq!(app.session.journal.last().map(|(id, _)| id.as_str()), Some(BLUR));
 }
@@ -237,11 +223,10 @@ fn cancelling_the_filter_prompt_keeps_the_type_layer() {
     menu(&mut app, BLUR).unwrap();
     // The menu again while it is up doesn't stack another prompt.
     menu(&mut app, BLUR).unwrap();
-    assert_eq!(app.framework.dialogs.open_dialogs().len(), 1);
-    let id = prompt(&app).unwrap();
-    let ctx = app.ctx().clone();
-    crate::dialogs::cancel(&mut app, &ctx, id).unwrap();
-    assert!(app.framework.dialogs.is_empty());
+    assert_eq!(app.ui.dialogs.len(), 1);
+    let id = prompt(&app).unwrap().id;
+    crate::dialogs::cancel(&mut app, id).unwrap();
+    assert!(app.ui.dialogs.is_empty());
     assert_eq!(past(&app), before.0);
     assert_eq!(*app.session.active().unwrap().doc, *before.1);
     assert_eq!(active_content(&app), "Type");
@@ -252,12 +237,12 @@ fn cancelling_the_filter_prompt_keeps_the_type_layer() {
 fn convert_to_smart_object_applies_a_smart_filter() {
     let mut app = app_with(Kind::Type);
     menu(&mut app, BLUR).unwrap();
-    let id = prompt(&app).unwrap();
-    choose(&mut app, id, "alternate").unwrap();
+    let id = prompt(&app).unwrap().id;
+    app.ui.dialog_mut(id).unwrap().fields.insert("choice".into(), json!("smartObject"));
     answer(&mut app, id);
     assert_eq!(active_content(&app), "Smart Object");
-    let blur = filter_dialog(&app, BLUR).expect("Gaussian Blur opens on the Smart Object");
-    answer(&mut app, blur);
+    let blur = filter_dialog(&app).expect("Gaussian Blur opens on the Smart Object");
+    crate::dialogs::confirm(&mut app, blur).unwrap();
     let st = app.session.active().unwrap();
     let LayerContent::Smart(sm) = &st.doc.layer(st.active_layer.unwrap()).unwrap().content else { panic!("a Smart Object") };
     assert_eq!(sm.smart_filters.iter().map(|f| f.command.as_str()).collect::<Vec<_>>(), [BLUR]);
@@ -269,9 +254,9 @@ fn a_filter_without_a_dialog_runs_after_rasterizing() {
     let mut app = app_with(Kind::Type);
     let before = past(&app);
     menu(&mut app, "filter.blur.blurMore").unwrap();
-    let id = prompt(&app).unwrap();
+    let id = prompt(&app).unwrap().id;
     answer(&mut app, id);
-    assert!(app.framework.dialogs.is_empty());
+    assert!(app.ui.dialogs.is_empty());
     assert_eq!(past(&app), before + 2);
     assert_eq!(active_content(&app), "Pixel");
 }
@@ -290,44 +275,70 @@ fn filters_stay_grey_where_rasterizing_would_not_help() {
     assert_eq!(crate::menus::is_enabled(&app, "edit.fill"), app.session.is_enabled("edit.fill"));
 }
 
-/// The filter prompt offers Convert to Smart Object only where the filter runs as a smart filter
-/// (Vanishing Point edits pixels only), and Rasterize opens the filter on the rasterized layer.
+/// The dialogs, and the filter a prompt queued, frame by frame.
+pub(super) fn harness(app: PhotocraftApp) -> egui_kittest::Harness<'static, PhotocraftApp> {
+    let h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(
+        |ui, app| {
+            crate::dialogs::show(app, ui.ctx());
+            run_pending(app, ui.ctx());
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h
+}
+
+/// The prompt's buttons, clicked: Rasterize, then the filter.
 #[test]
 fn the_filter_prompt_offers_convert_rasterize_and_cancel() {
-    // (filter, offers Convert to Smart Object, what shows the filter opened)
-    type Opened = fn(&PhotocraftApp) -> bool;
-    let table: [(&str, bool, Opened); 2] =
-        [(BLUR, true, |app| filter_dialog(app, BLUR).is_some()), ("filter.vanishingPoint", false, |app| crate::distort_ui::modal_workspace(app).is_some())];
-    for (filter, convert, opened) in table {
-        let mut app = app_with(Kind::Type);
-        menu(&mut app, filter).unwrap();
-        let id = prompt(&app).unwrap_or_else(|| panic!("{filter}: no prompt"));
-        assert_eq!(choose(&mut app, id, "alternate").is_ok(), convert, "{filter}: Convert to Smart Object");
-        assert!(choose(&mut app, id, "cancel").is_ok(), "{filter}: Cancel");
-        choose(&mut app, id, "proceed").unwrap();
-        answer(&mut app, id);
-        assert_eq!(active_content(&app), "Pixel", "{filter}");
-        assert!(opened(&app), "{filter}: opens on the rasterized layer");
-    }
+    use egui_kittest::kittest::Queryable;
+    let app = app_with(Kind::Type);
+    let mut h = harness(app);
+    menu(h.state_mut(), BLUR).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Convert to Smart Object");
+    h.get_by_label("Cancel");
+    h.get_by_label("Rasterize").click();
+    h.run_steps(4);
+    assert_eq!(active_content(h.state()), "Pixel");
+    assert!(filter_dialog(h.state()).is_some());
+}
+
+#[test]
+fn the_convert_button_converts_to_a_smart_object() {
+    use egui_kittest::kittest::Queryable;
+    let app = app_with(Kind::Type);
+    let mut h = harness(app);
+    menu(h.state_mut(), BLUR).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Convert to Smart Object").click();
+    h.run_steps(4);
+    assert_eq!(active_content(h.state()), "Smart Object");
+    assert!(filter_dialog(h.state()).is_some());
 }
 
 /// The filters with their own window or mode open on the rasterized layer, or on the Smart Object.
 #[test]
 fn filters_with_their_own_window_open_after_the_prompt() {
-    // (filter, runs on a Smart Object as a smart filter)
-    let filters = [("filter.liquify", true), ("filter.filterGallery", true), ("filter.cameraRaw", true), ("filter.vanishingPoint", false)];
-    for (filter, smart) in filters {
-        for choice in ["proceed", "alternate"].into_iter().filter(|choice| smart || *choice == "proceed") {
+    type IsOpen = fn(&PhotocraftApp) -> bool;
+    let open: [(&str, IsOpen); 4] = [
+        ("filter.liquify", |a| a.distort.liquify.is_some()),
+        ("filter.filterGallery", |a| a.distort.gallery.is_some()),
+        ("filter.cameraRaw", |a| a.camera_raw.is_some()),
+        ("filter.adaptiveWideAngle", |a| a.wide_angle.is_some()),
+    ];
+    for (filter, is_open) in open {
+        for choice in ["rasterize", "smartObject"] {
             let mut app = app_with(Kind::Type);
             assert!(crate::menus::is_enabled(&app, filter), "{filter}");
             menu(&mut app, filter).unwrap();
-            assert!(crate::distort_ui::modal_workspace(&app).is_none(), "{filter}: waits for the answer");
-            let id = prompt(&app).unwrap_or_else(|| panic!("{filter}: no prompt"));
-            choose(&mut app, id, choice).unwrap();
+            assert!(!is_open(&app), "{filter}: waits for the answer");
+            let id = prompt(&app).unwrap_or_else(|| panic!("{filter}: no prompt")).id;
+            app.ui.dialog_mut(id).unwrap().fields.insert("choice".into(), json!(choice));
             answer(&mut app, id);
             assert!(!app.ui.status_error, "{filter}/{choice}: {}", app.ui.status);
-            assert_eq!(active_content(&app), if choice == "proceed" { "Pixel" } else { "Smart Object" }, "{filter}");
-            assert!(crate::distort_ui::modal_workspace(&app).is_some(), "{filter}/{choice}: its window opens");
+            assert_eq!(active_content(&app), if choice == "rasterize" { "Pixel" } else { "Smart Object" }, "{filter}");
+            assert!(is_open(&app), "{filter}/{choice}: its window opens");
         }
     }
 }
@@ -346,7 +357,7 @@ fn last_filter_on_a_type_layer_needs_a_filter_to_repeat() {
     assert!(crate::menus::is_enabled(&app, "filter.lastFilter"));
     let before = past(&app);
     menu(&mut app, "filter.lastFilter").unwrap();
-    let id = prompt(&app).expect("the prompt");
+    let id = prompt(&app).expect("the prompt").id;
     answer(&mut app, id);
     assert!(!app.ui.status_error, "{}", app.ui.status);
     assert_eq!(active_content(&app), "Pixel");
@@ -369,11 +380,33 @@ fn every_filter_live_on_pixels_asks_on_a_type_layer() {
         }
         assert!(crate::menus::is_enabled(&app, id), "{id}");
         menu(&mut app, id).unwrap();
-        let d = prompt(&app).unwrap_or_else(|| panic!("{id}: no prompt"));
+        let d = prompt(&app).unwrap_or_else(|| panic!("{id}: no prompt")).id;
         answer(&mut app, d);
         assert!(!app.ui.status_error, "{id}: {}", app.ui.status);
         assert_eq!(active_content(&app), "Pixel", "{id}");
         asked += 1;
     }
     assert!(asked > 40, "{asked} filters");
+}
+
+/// Vanishing Point edits pixels only: its prompt offers Rasterize, not Convert to Smart Object.
+#[test]
+fn vanishing_point_offers_only_rasterize() {
+    use egui_kittest::kittest::Queryable;
+    let app = app_with(Kind::Type);
+    let mut h = harness(app);
+    assert!(crate::menus::is_enabled(h.state(), "filter.vanishingPoint"));
+    menu(h.state_mut(), "filter.vanishingPoint").unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("Convert to Smart Object").is_none());
+    let id = prompt(h.state()).unwrap().id;
+    h.state_mut().ui.dialog_mut(id).unwrap().fields.insert("choice".into(), json!("smartObject"));
+    assert!(crate::dialogs::confirm(h.state_mut(), id).is_err(), "no conversion behind its back");
+    assert_eq!(active_content(h.state()), "Type");
+    menu(h.state_mut(), "filter.vanishingPoint").unwrap();
+    h.run_steps(4);
+    h.get_by_label("Rasterize").click();
+    h.run_steps(4);
+    assert_eq!(active_content(h.state()), "Pixel");
+    assert!(h.state().distort.vanishing.is_some(), "Vanishing Point opens");
 }

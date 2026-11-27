@@ -28,19 +28,52 @@ fn tangent_defect(m: &BezierMesh) -> f64 {
 }
 
 #[test]
-fn dragging_an_anchor_or_handle_keeps_the_surface_smooth_across_the_lines() {
+fn dragging_an_anchor_keeps_the_surface_smooth_and_a_handle_turns_its_opposite() {
     let mut base = BezierMesh::identity([0.0, 0.0, 300.0, 300.0], 1, 1);
     for s in [0.3, 0.55, 0.9] {
         assert!(base.split_u(s));
         assert!(base.split_v(s));
     }
     let nx = base.nx();
-    // Every kind of point on a grid line, interior and border: anchors, handles each way.
-    for (i, j) in [(6, 6), (7, 6), (5, 6), (6, 7), (6, 5), (3, 9), (9, 3), (0, 6), (6, 0), (4, 3), (3, 4), (12, 12)] {
+    let moved = |m: &BezierMesh, i: usize, j: usize| m.points[j * nx + i] != base.points[j * nx + i];
+    // Anchors, interior and border: the whole block moves, so the lines stay smooth through them.
+    for (i, j) in [(6, 6), (3, 9), (9, 3), (0, 6), (6, 0), (12, 12)] {
         let mut m = base.clone();
         m.drag_point(&base.points, j * nx + i, [23.0, -31.0]);
         assert_eq!(m.points[j * nx + i], [base.points[j * nx + i][0] + 23.0, base.points[j * nx + i][1] - 31.0], "({i}, {j}) lands on the pointer");
+        assert!(i + 1 >= nx || moved(&m, i + 1, j), "({i}, {j}) takes its handles along");
         assert!(tangent_defect(&m) < 1e-6, "({i}, {j}): {}", tangent_defect(&m));
+    }
+    // Handles each way, as in Photoshop: the dragged handle follows the pointer and the opposite
+    // handle on the same anchor turns to stay in line with it, keeping its length, so the line
+    // doesn't bend sharply at the anchor.
+    let at = |m: &BezierMesh, i: usize, j: usize| m.points[j * nx + i];
+    for ((i, j), (oi, oj)) in [((7, 6), (5, 6)), ((5, 6), (7, 6)), ((6, 7), (6, 5)), ((6, 5), (6, 7)), ((4, 3), (2, 3)), ((3, 4), (3, 2))] {
+        let mut m = base.clone();
+        m.drag_point(&base.points, j * nx + i, [23.0, -31.0]);
+        assert_eq!(m.points[j * nx + i], [base.points[j * nx + i][0] + 23.0, base.points[j * nx + i][1] - 31.0], "({i}, {j}) lands on the pointer");
+        let anchor = if i % 3 == 0 { (i, j - j % 3 + if j % 3 == 2 { 3 } else { 0 }) } else { (i - i % 3 + if i % 3 == 2 { 3 } else { 0 }, j) };
+        assert!(!moved(&m, anchor.0, anchor.1), "({i}, {j}): its anchor stays");
+        let (a, h, o) = (at(&m, anchor.0, anchor.1), at(&m, i, j), at(&m, oi, oj));
+        let (v, w) = ([h[0] - a[0], h[1] - a[1]], [o[0] - a[0], o[1] - a[1]]);
+        let o0 = at(&base, oi, oj);
+        assert!(moved(&m, oi, oj), "({i}, {j}): the opposite handle ({oi}, {oj}) turns");
+        assert!((v[0] * w[1] - v[1] * w[0]).abs() < 1e-9 && v[0] * w[0] + v[1] * w[1] < 0.0, "({i}, {j}): in line through the anchor, on its other side");
+        assert!((w[0].hypot(w[1]) - (o0[0] - a[0]).hypot(o0[1] - a[1])).abs() < 1e-9, "({i}, {j}): the opposite handle keeps its length");
+        // The hidden points beside it across its line come along with it.
+        let across = if i % 3 == 0 { [(oi - 1, oj), (oi + 1, oj)] } else { [(oi, oj - 1), (oi, oj + 1)] };
+        for (x, y) in across {
+            let d = [o[0] - o0[0], o[1] - o0[1]];
+            assert_eq!(at(&m, x, y), [at(&base, x, y)[0] + d[0], at(&base, x, y)[1] + d[1]], "({i}, {j}): ({x}, {y}) follows its handle");
+        }
+    }
+    // An anchor on the border has no handle on the other side: only the dragged one moves.
+    let last = nx - 1;
+    for (i, j) in [(1, 0), (0, 1), (last - 1, 0), (0, last - 1)] {
+        let mut m = base.clone();
+        m.drag_point(&base.points, j * nx + i, [23.0, -31.0]);
+        let changed = (0..m.points.len()).filter(|k| m.points[*k] != base.points[*k]).count();
+        assert!(changed <= 3, "({i}, {j}): {changed} points moved");
     }
 }
 
@@ -63,13 +96,19 @@ fn fold_fraction(m: &BezierMesh) -> f64 {
 
 #[test]
 fn a_pull_within_a_quarter_cell_never_folds_the_surface() {
-    // 75 px cells: dragging a quarter of a cell, any direction, anywhere in the grid must not tear the picture.
-    let base = BezierMesh::identity([0.0, 0.0, 300.0, 300.0], 4, 4);
-    for (s, t) in [(0.42, 0.42), (0.75, 0.2), (0.2, 0.2), (0.5, 0.5), (0.85, 0.7), (0.3, 0.7)] {
-        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.7, 0.7), (-0.7, 0.7)] {
-            let mut m = base.clone();
-            m.pull(&base.points, s, t, [dx * 19.0, dy * 19.0]);
-            assert_eq!(fold_fraction(&m), 0.0, "({s}, {t}) by ({dx}, {dy}) quarter cells");
+    // Dragging a quarter of a 75 px cell, any direction, anywhere on the grid must not tear the
+    // picture: on the one-patch grid, whose neighbourhood follows the pull, a quarter cell; on a
+    // grid cut 4 × 4, whose anchors stay where they are (as in Photoshop) so only the grabbed
+    // patch bends, an eighth.
+    let one = BezierMesh::identity([0.0, 0.0, 300.0, 300.0], 1, 1);
+    let cut = BezierMesh::identity([0.0, 0.0, 300.0, 300.0], 4, 4);
+    for (base, reach) in [(one, 19.0), (cut, 9.5)] {
+        for (s, t) in [(0.42, 0.42), (0.75, 0.2), (0.2, 0.2), (0.5, 0.5), (0.85, 0.7), (0.3, 0.7)] {
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.7, 0.7), (-0.7, 0.7)] {
+                let mut m = base.clone();
+                m.pull(&base.points, s, t, [dx * reach, dy * reach]);
+                assert_eq!(fold_fraction(&m), 0.0, "({s}, {t}) by ({dx}, {dy}) × {reach} px");
+            }
         }
     }
 }
@@ -456,4 +495,59 @@ fn locate_binary_search_matches_linear_scan() {
         assert_eq!(BezierMesh::locate(&knots, s), linear(s), "knot={s}");
     }
     assert_eq!(BezierMesh::locate(&knots, f64::NAN), linear(f64::NAN));
+}
+
+/// Photoshop: once a warp has splits, dragging the grid between them bends that patch only: no
+/// anchor moves (the split points along the dragged edge stay where they are), the handles at
+/// the ends of the dragged side turn, and the neighbouring patches bend with them.
+#[test]
+fn a_pull_on_a_split_grid_keeps_every_anchor_in_place() {
+    let mut base = BezierMesh::identity([0.0, 0.0, 600.0, 400.0], 1, 1);
+    assert!(base.split_u(0.3) && base.split_u(0.7) && base.split_v(0.5));
+    let (cols, rows, nx) = (base.us.len() - 1, base.vs.len() - 1, base.nx());
+    let anchors: Vec<usize> = (0..=rows).flat_map(|aj| (0..=cols).map(move |ai| 3 * aj * nx + 3 * ai)).collect();
+    // On the top edge between the two vertical splits, pulled down (the screenshot's drag), and
+    // inside a patch.
+    for (s, t, d) in [(0.5, 0.0, [0.0, 90.0]), (0.5, 0.02, [0.0, 60.0]), (0.15, 0.7, [40.0, -30.0]), (0.5, 0.5, [-80.0, 50.0])] {
+        let mut m = base.clone();
+        m.pull(&base.points, s, t, d);
+        for &k in &anchors {
+            assert_eq!(m.points[k], base.points[k], "({s}, {t}): anchor {k} moved");
+        }
+        let (before, after) = (base.eval(s, t), m.eval(s, t));
+        assert!((after[0] - before[0] - d[0]).abs() < 1e-3 && (after[1] - before[1] - d[1]).abs() < 1e-3, "({s}, {t}): {after:?}");
+        assert!(tangent_defect(&m) < 1e-6, "({s}, {t}): smooth through the anchors");
+    }
+    // The top-edge drag turns the split anchors' handles: the neighbouring top segments bow up.
+    let mut m = base.clone();
+    m.pull(&base.points, 0.5, 0.0, [0.0, 90.0]);
+    assert!(m.eval(0.15, 0.0)[1] < -1.0 && m.eval(0.85, 0.0)[1] < -1.0, "{:?} {:?}", m.eval(0.15, 0.0), m.eval(0.85, 0.0));
+}
+
+#[test]
+fn a_pull_near_the_side_of_a_one_column_grid_stays_on_the_pointer() {
+    // A grid split one way (Split Horizontally on Default: one column, two or three rows) has
+    // every patch on the picture's sides. A grab within the border zone (12% of the box) damps
+    // those sides' handles, and the pull overshot by up to 1 / that damping: past twice the gap,
+    // each of its steps grew the error, so the handles flew thousands of pixels off and the
+    // preview became giant triangles across the screen.
+    for (cols, rows) in [(1usize, 2usize), (1, 3), (2, 1), (3, 1)] {
+        let base = BezierMesh::identity([0.0, 0.0, 400.0, 300.0], cols, rows);
+        for k in 1..12 {
+            let edge = k as f64 / 100.0;
+            // Along the side, away from the anchors where the grid is cut.
+            for along in [0.17, 0.42, 0.83] {
+                for (s, t) in [(edge, along), (1.0 - edge, along), (along, edge), (along, 1.0 - edge)] {
+                    for d in [[60.0, 0.0], [-60.0, 0.0], [0.0, 60.0], [0.0, -60.0], [42.0, 42.0]] {
+                        let mut m = base.clone();
+                        m.pull(&base.points, s, t, d);
+                        let (before, after) = (base.eval(s, t), m.eval(s, t));
+                        assert!((after[0] - before[0] - d[0]).hypot(after[1] - before[1] - d[1]) < 1e-3, "{cols}x{rows} ({s}, {t}) by {d:?}: {after:?}");
+                        let moved = m.points.iter().zip(&base.points).map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1])).fold(0.0f64, f64::max);
+                        assert!(moved < 600.0, "{cols}x{rows} ({s}, {t}) by {d:?}: a control point moved {moved} px");
+                    }
+                }
+            }
+        }
+    }
 }

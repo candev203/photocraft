@@ -40,7 +40,7 @@ fn selected(s: &Session) -> Option<(i32, i32)> {
 }
 
 /// Greys 100 to 130 (x 100–380) selected, as tolerance 32 on the first block selects them, plus
-/// the Anti-alias fringe: column 380 of grey 135 at about 251/255, as measured in #11776.
+/// the Anti-alias fringe: column 380 of grey 135 at 249/255, 3 levels past the tolerance.
 fn ramp_selected() -> Session {
     let mut s = ramp();
     wand(&mut s, 110, 32.0, "replace");

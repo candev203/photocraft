@@ -8,7 +8,6 @@ mod affinity;
 mod artboard_export_names;
 mod artboard_move_overflow;
 mod atn_adjustment_make_props;
-mod atn_bucket_color;
 mod atn_calculations;
 mod atn_classic_gradient;
 mod atn_color_lookup;

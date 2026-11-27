@@ -129,14 +129,10 @@ impl PhotocraftApp {
     /// menu commands and the engine all edit the mask. A view change only: no command, no step.
     pub(crate) fn target_mask_over_colour_rows(&mut self) {
         use photocraft_engine::channel_cmds::ChannelTarget;
-        let Some(st) = self.session.active() else { return };
+        let Some(st) = self.session.active_mut() else { return };
         let raster_with_mask =
             st.active_layer.and_then(|id| st.doc.layer(id)).is_some_and(|l| l.mask.is_some() && matches!(l.content, photocraft_doc::LayerContent::Raster(_)));
-        if matches!(st.channel_view.target, ChannelTarget::Color(_))
-            && photocraft_engine::mask_view_cmds::current(st).is_none()
-            && raster_with_mask
-            && let Some(st) = self.session.active_mut()
-        {
+        if matches!(st.channel_view.target, ChannelTarget::Color(_)) && photocraft_engine::mask_view_cmds::current(st).is_none() && raster_with_mask {
             let v = &mut st.channel_view;
             v.target = ChannelTarget::LayerMask;
             v.selected_colors.clear();
@@ -148,10 +144,7 @@ impl PhotocraftApp {
     /// active layer (a shape layer's path is its content, not a mask). Targeting a mask or the
     /// pixels brings back that target's foreground/background pair, as in Photoshop (#2166).
     pub(crate) fn sync_mask_targets(&mut self) {
-        // Read through `active`, and borrow the document to change only for the one write below: the borrow moves its
-        // `Tracked` revision, and this runs after every command and control request.
-        let mut untarget_mask = false;
-        if let Some(st) = self.session.active() {
+        if let Some(st) = self.session.active_mut() {
             use photocraft_engine::channel_cmds::ChannelTarget;
             let channel = st.channel_view.target;
             match photocraft_engine::mask_view_cmds::current(st) {
@@ -184,13 +177,12 @@ impl PhotocraftApp {
             if self.ui.mask_target && st.active_layer.and_then(|id| st.doc.layer(id)).is_none_or(|l| l.mask.is_none()) {
                 self.ui.mask_target = false;
             }
-            untarget_mask = !self.ui.mask_target && st.channel_view.target == photocraft_engine::channel_cmds::ChannelTarget::LayerMask;
+            if !self.ui.mask_target && st.channel_view.target == photocraft_engine::channel_cmds::ChannelTarget::LayerMask {
+                st.channel_view.target = photocraft_engine::channel_cmds::ChannelTarget::Composite;
+            }
             if !self.ui.mask_target || self.ui.properties_layer != st.active_layer.map(|l| l.0) {
                 self.ui.properties_layer = None;
             }
-        }
-        if untarget_mask && let Some(st) = self.session.active_mut() {
-            st.channel_view.target = photocraft_engine::channel_cmds::ChannelTarget::Composite;
         }
         if self.ui.filter_mask_target.is_some() && !self.filter_mask_targeted() {
             self.ui.filter_mask_target = None;

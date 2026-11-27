@@ -855,6 +855,51 @@ fn bevel_contour_and_texture_shape_the_height() {
     assert!(mid > flat + 0.5, "{mid} vs {flat}");
 }
 
+/// The outside half of an emboss ends where the bevel itself does. A texture adds height over the
+/// whole map, and a contour that starts high raises every pixel the bevel never reaches; either
+/// one made the outside half shade the whole effect region, a dark rectangle the size of the
+/// layer's bounds over everything beneath it.
+#[test]
+fn emboss_outside_half_stays_within_the_bevel_reach() {
+    let n = 60;
+    let shape = square(n, 25, 35);
+    let l = GlobalLight::default();
+    let mut sf = photocraft_raster::Surface::new(photocraft_color::PixelFormat::RGBA8);
+    sf.fill_rect(Rect::new(0, 0, 4, 2), &[0.0, 0.0, 0.0, 1.0]);
+    sf.fill_rect(Rect::new(0, 2, 4, 4), &[1.0, 1.0, 1.0, 1.0]);
+    let pats = [Pattern::new("stripes", sf, 4, 4)];
+    let prepared = PreparedPatterns::new(&pats, PREPARED_PATTERN_BYTES);
+    let tex = TextureCtx { rect: Rect::new(0, 0, n as i32, n as i32), patterns: &pats, anchor: (0.0, 0.0) };
+    let mut plain = bevel_of(BevelStyle::Emboss, BevelTechnique::Smooth);
+    plain.size = 6.0;
+    let mut textured = plain.clone();
+    textured.texture =
+        Some(photocraft_doc::BevelTexture { name: "stripes".into(), id: String::new(), scale: 1.0, depth: 1.0, invert: false, link: true, phase: (0.0, 0.0) });
+    let mut raised = plain.clone();
+    let falling = vec![photocraft_doc::adjust::CurvePoint { input: 0.0, output: 1.0 }, photocraft_doc::adjust::CurvePoint { input: 1.0, output: 0.0 }];
+    raised.contour =
+        Some(photocraft_doc::BevelContour { contour: Contour::Custom { name: "falling".into(), points: falling, corners: vec![] }, range: 1.0, anti_alias: false });
+    // A gloss contour that darkens a flat face, so a raised flat outside would show.
+    let dim = vec![
+        photocraft_doc::adjust::CurvePoint { input: 0.0, output: 0.0 },
+        photocraft_doc::adjust::CurvePoint { input: 0.5, output: 0.2 },
+        photocraft_doc::adjust::CurvePoint { input: 1.0, output: 1.0 },
+    ];
+    raised.gloss_contour = Contour::Custom { name: "dim".into(), points: dim, corners: vec![] };
+    let far = |m: &Map| (0..10).flat_map(|y| (0..10).map(move |x| (x, y))).map(|(x, y)| m.v[y * n + x]).fold(0.0f32, f32::max);
+    let (base, _) = bevel_maps(&shape, &plain, &l, &tex, &prepared);
+    for (name, b) in [("texture", &textured), ("contour", &raised)] {
+        let (maps, paint) = bevel_maps(&shape, b, &l, &tex, &prepared);
+        assert_eq!(paint, BevelPaint::Both);
+        for m in &maps {
+            assert_eq!(far(m), 0.0, "{name}: shaded far outside the bevel");
+        }
+        // The outside half still shades next to the shape, where the plain emboss does.
+        let near = |m: &[Map]| (20..40).map(|x| m[0].v[24 * n + x] + m[1].v[24 * n + x]).sum::<f32>();
+        assert!(near(&base) > 0.5 && near(&maps) > 0.5, "{name}: {} / {}", near(&base), near(&maps));
+    }
+}
+
 #[test]
 fn glow_range_stretches_the_contour() {
     let mut g = Glow {

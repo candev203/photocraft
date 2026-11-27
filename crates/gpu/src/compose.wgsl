@@ -255,17 +255,20 @@ fn set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
 fn blend_rgb(mode: i32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
     // blend_rgb_within: 32-bit documents keep values above 1 (f32::MAX).
     let top = select(1.0, F32_MAX, (op.flags & F_HDR) != 0u);
+    // One exit, as in `blend_channel` (FXC X3507).
+    var r: vec3<f32>;
     switch mode {
-        case 24: { return set_lum(set_sat(cs, sat(cb)), lum(cb), top); } // Hue
-        case 25: { return set_lum(set_sat(cb, sat(cs)), lum(cb), top); } // Saturation
-        case 26: { return set_lum(cs, lum(cb), top); }                  // Color
-        case 27: { return set_lum(cb, lum(cs), top); }                  // Luminosity
-        case 7: { return select(cb, cs, lum(cs) < lum(cb)); }      // DarkerColor
-        case 12: { return select(cb, cs, lum(cs) > lum(cb)); }     // LighterColor
+        case 24: { r = set_lum(set_sat(cs, sat(cb)), lum(cb), top); } // Hue
+        case 25: { r = set_lum(set_sat(cb, sat(cs)), lum(cb), top); } // Saturation
+        case 26: { r = set_lum(cs, lum(cb), top); }                  // Color
+        case 27: { r = set_lum(cb, lum(cs), top); }                  // Luminosity
+        case 7: { r = select(cb, cs, lum(cs) < lum(cb)); }      // DarkerColor
+        case 12: { r = select(cb, cs, lum(cs) > lum(cb)); }     // LighterColor
         default: {
-            return vec3(blend_channel(mode, cb.r, cs.r), blend_channel(mode, cb.g, cs.g), blend_channel(mode, cb.b, cs.b));
+            r = vec3(blend_channel(mode, cb.r, cs.r), blend_channel(mode, cb.g, cs.g), blend_channel(mode, cb.b, cs.b));
         }
     }
+    return r;
 }
 
 fn composite(mode: i32, b: vec4<f32>, s: vec4<f32>, opacity: f32) -> vec4<f32> {
@@ -288,7 +291,8 @@ fn composite(mode: i32, b: vec4<f32>, s: vec4<f32>, opacity: f32) -> vec4<f32> {
 // `psblend::text_encode` / `text_decode`: linear light raised to 1 / gamma.
 fn text_enc(c: vec3<f32>, g: f32) -> vec3<f32> {
     let l = vec3(srgb_to_linear(max(c.r, 0.0)), srgb_to_linear(max(c.g, 0.0)), srgb_to_linear(max(c.b, 0.0)));
-    return pow(l, vec3(1.0 / g));
+    // The base is never negative, but FXC (D3D12) can't see that and warns (X3571).
+    return pow(max(l, vec3(0.0)), vec3(1.0 / g));
 }
 fn text_dec(v: vec3<f32>, g: f32) -> vec3<f32> {
     let l = pow(max(v, vec3(0.0)), vec3(g));
@@ -370,7 +374,8 @@ fn composite_normal_fill(b: vec4<f32>, s: vec4<f32>, opacity: f32, fill: f32) ->
 // photocraft_color::convert::{srgb_to_lab, lab_to_srgb} (D50, Bradford to sRGB).
 const D50: vec3<f32> = vec3(0.96422, 1.0, 0.82521);
 fn lab_f(t: f32) -> f32 {
-    if (t > 0.008856452) { return pow(t, 1.0 / 3.0); }   // (6/29)^3
+    // The base is positive on this branch, but FXC (D3D12) can't see that and warns (X3571).
+    if (t > 0.008856452) { return pow(max(t, 0.0), 1.0 / 3.0); }   // (6/29)^3
     return t / 0.12841855 + 0.13793103;                    // 3 (6/29)^2, 4/29
 }
 fn lab_finv(t: f32) -> f32 {
@@ -410,7 +415,8 @@ fn dissolve_noise(d: vec2<i32>) -> f32 {
 
 fn srgb_to_linear(v: f32) -> f32 {
     if (v <= 0.04045) { return v / 12.92; }
-    return pow((v + 0.055) / 1.055, 2.4);
+    // The base is positive on this branch, but FXC (D3D12) can't see that and warns (X3571).
+    return pow(max((v + 0.055) / 1.055, 0.0), 2.4);
 }
 fn linear_to_srgb(v: f32) -> f32 {
     if (v <= 0.0031308) { return v * 12.92; }
@@ -450,8 +456,10 @@ fn vibrance_lin(c: vec3<f32>, v: f32, b0: vec4<f32>, b1: vec3<f32>) -> vec3<f32>
         if (h <= 30.0) { w = 1.0; }
         else if (h < 45.0) { w = (45.0 - h) / 15.0; }
         else if (h >= 300.0) { w = (h - 300.0) / 60.0; }
-        let a = v * (1.0 - w) + 0.64 * pow(v, 1.6) * w;
-        let boost = (b0.x * a + b0.y * a * a) * pow(t, b0.z) * pow(1.0 - t, b0.w)
+        // The bases are never negative (v >= 0 here, t in 0..1), but FXC (D3D12) can't see that and
+        // warns (X3571).
+        let a = v * (1.0 - w) + 0.64 * pow(max(v, 0.0), 1.6) * w;
+        let boost = (b0.x * a + b0.y * a * a) * pow(max(t, 0.0), b0.z) * pow(max(1.0 - t, 0.0), b0.w)
             * exp((b1.x + b1.y * a + b1.z * (1.0 - t)) * max(1.0 - mx, 0.0));
         t2 = min(t * (1.0 + boost), 1.0);
         v2 = mx + v / 4.0 * shape;
@@ -632,14 +640,18 @@ fn tone_channel(row: i32, v: f32, identity: f32, extrapolate: f32) -> f32 {
     return lut(row, v);
 }
 
+// One exit, not a return per case: FXC (D3D12) mis-analyses an early return inside a case of a
+// switch it inlines and rejects the function with X3507 ("not all control paths return a value"),
+// which leaves the whole compositor without a pipeline and the app on the CPU renderer.
 fn adjust(c: vec3<f32>) -> vec3<f32> {
     let hdr = (op.flags & F_HDR) != 0u;
     let p0 = op.p0;
     let p1 = op.p1;
     let p2 = op.p2;
     let p3 = op.p3;
+    var r = c;
     switch op.kind {
-        case 1: { return 1.0 - c; }                                            // Invert
+        case 1: { r = 1.0 - c; }                                            // Invert
         case 2: {                                                              // Threshold (compose::adjust::threshold_white)
             // p0.x = 8-bit level; p0.y = 1: 8-bit levels, 2: 16-bit samples against p0.z, 0: float.
             // Sums of 30 R + 59 G + 11 B over whole samples are exact in f32.
@@ -650,20 +662,20 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
                 let s = 30.0 * v.r + 59.0 * v.g + 11.0 * v.b;
                 white = select(s >= 100.0 * p0.z, s > 100.0 * p0.x - 50.0, p0.y < 1.5);
             }
-            return vec3(select(0.0, 1.0, white));
+            r = vec3(select(0.0, 1.0, white));
         }
         case 3: {                                                              // Posterize (p0.x levels; p0.y = 1: 16-bit)
-            if p0.y > 0.5 { return vec3(posterize16(c.r, p0.x), posterize16(c.g, p0.x), posterize16(c.b, p0.x)); }
-            return vec3(posterize(c.r, p0.x), posterize(c.g, p0.x), posterize(c.b, p0.x));
+            if p0.y > 0.5 { r = vec3(posterize16(c.r, p0.x), posterize16(c.g, p0.x), posterize16(c.b, p0.x)); }
+            else { r = vec3(posterize(c.r, p0.x), posterize(c.g, p0.x), posterize(c.b, p0.x)); }
         }
         case 4: {                                                              // B/C legacy: brightness before (p0.x) or after (p0.w) contrast around the pivot (p0.z); 32-bit unclipped
             let v = (c + p0.x - p0.z) * p0.y + p0.z + p0.w;
-            if (hdr) { return v; }
-            return clamp(v, vec3(0.0), vec3(1.0));
+            if (hdr) { r = v; }
+            else { r = clamp(v, vec3(0.0), vec3(1.0)); }
         }
-        case 6: { return vec3(exposure(c.r, p0), exposure(c.g, p0), exposure(c.b, p0)); }  // Exposure
-        case 7: { return vec3(tone_channel(0, c.r, p0.x, p0.w), tone_channel(1, c.g, p0.y, p0.w), tone_channel(2, c.b, p0.z, p0.w)); } // Levels / Curves / modern Brightness/Contrast (compose::adjust::modern_lut)
-        case 17: { return vec3(levels_float(0, levels_float(1, c.r)), levels_float(0, levels_float(2, c.g)), levels_float(0, levels_float(3, c.b))); }
+        case 6: { r = vec3(exposure(c.r, p0), exposure(c.g, p0), exposure(c.b, p0)); }  // Exposure
+        case 7: { r = vec3(tone_channel(0, c.r, p0.x, p0.w), tone_channel(1, c.g, p0.y, p0.w), tone_channel(2, c.b, p0.z, p0.w)); } // Levels / Curves / modern Brightness/Contrast (compose::adjust::modern_lut)
+        case 17: { r = vec3(levels_float(0, levels_float(1, c.r)), levels_float(0, levels_float(2, c.g)), levels_float(0, levels_float(3, c.b))); }
         case 8: {                                                              // Hue/Saturation
             let hsl = rgb_to_hsl(c);
             var hh: f32;
@@ -683,45 +695,46 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
                 // compose::adjust::hue_saturation: Colorize at the lightened / darkened lightness.
                 var ll = hsl.z * (1.0 + light);
                 if (light > 0.0) { ll = hsl.z + (1.0 - hsl.z) * light; }
-                return hsl_to_rgb(rem_euclid(p0.x, 360.0) / 360.0, min(abs(sat), 1.0), ll);
-            }
-            // Lightness first, then hue and saturation of the result.
-            var lc = c * (1.0 + light);
-            if (light > 0.0) { lc = c + (1.0 - c) * light; }
-            let lh = rgb_to_hsl(lc);
-            hh = rem_euclid(lh.x + (p0.x + dh) / 360.0, 1.0);
-            var rgb: vec3<f32>;
-            if (hdr) {
-                // 32-bit: the chroma scaled around the lightness, unclipped, by Photoshop's factor
-                // in whole numbers (compose::adjust::hue_saturation_in, hdr_saturation_factor).
-                var k: f32;
-                if (sat <= 0.0) {
-                    k = 1.0 - floor(-sat * 256.0 + 1e-4) / 256.0;
-                } else {
-                    let steps = min(u32(floor(sat * 254.0 + 1e-4)), 254u);
-                    k = f32(min(65280u / (255u - steps), 32767u)) / 256.0;
-                }
-                let d = (max(max(lc.r, lc.g), lc.b) - min(min(lc.r, lc.g), lc.b)) * k;
-                let lo = lh.z - d / 2.0;
-                let hi = lh.z + d / 2.0;
-                rgb = vec3(hue_ch(lo, hi, hh + 1.0 / 3.0), hue_ch(lo, hi, hh), hue_ch(lo, hi, hh - 1.0 / 3.0));
+                r = hsl_to_rgb(rem_euclid(p0.x, 360.0) / 360.0, min(abs(sat), 1.0), ll);
             } else {
-                // Raising saturation divides by 1 - s; lowering it multiplies by 1 + s.
-                if (sat > 0.0) {
-                    ss = clamp(lh.y / max(1.0 - sat, 1.0 / 512.0), 0.0, 1.0);
+                // Lightness first, then hue and saturation of the result.
+                var lc = c * (1.0 + light);
+                if (light > 0.0) { lc = c + (1.0 - c) * light; }
+                let lh = rgb_to_hsl(lc);
+                hh = rem_euclid(lh.x + (p0.x + dh) / 360.0, 1.0);
+                var rgb: vec3<f32>;
+                if (hdr) {
+                    // 32-bit: the chroma scaled around the lightness, unclipped, by Photoshop's factor
+                    // in whole numbers (compose::adjust::hue_saturation_in, hdr_saturation_factor).
+                    var k: f32;
+                    if (sat <= 0.0) {
+                        k = 1.0 - floor(-sat * 256.0 + 1e-4) / 256.0;
+                    } else {
+                        let steps = min(u32(floor(sat * 254.0 + 1e-4)), 254u);
+                        k = f32(min(65280u / (255u - steps), 32767u)) / 256.0;
+                    }
+                    let d = (max(max(lc.r, lc.g), lc.b) - min(min(lc.r, lc.g), lc.b)) * k;
+                    let lo = lh.z - d / 2.0;
+                    let hi = lh.z + d / 2.0;
+                    rgb = vec3(hue_ch(lo, hi, hh + 1.0 / 3.0), hue_ch(lo, hi, hh), hue_ch(lo, hi, hh - 1.0 / 3.0));
                 } else {
-                    ss = clamp(lh.y * (1.0 + sat), 0.0, 1.0);
+                    // Raising saturation divides by 1 - s; lowering it multiplies by 1 + s.
+                    if (sat > 0.0) {
+                        ss = clamp(lh.y / max(1.0 - sat, 1.0 / 512.0), 0.0, 1.0);
+                    } else {
+                        ss = clamp(lh.y * (1.0 + sat), 0.0, 1.0);
+                    }
+                    rgb = hsl_to_rgb(hh, ss, lh.z);
                 }
-                rgb = hsl_to_rgb(hh, ss, lh.z);
+                // compose::adjust::range_lightness: towards the brightest channel when raised, the darkest when lowered.
+                let rl = clamp(dl, -1.0, 1.0);
+                if (rl > 0.0) {
+                    rgb = rgb + (vec3(max(rgb.r, max(rgb.g, rgb.b))) - rgb) * rl;
+                } else if (rl < 0.0) {
+                    rgb = rgb + (vec3(min(rgb.r, min(rgb.g, rgb.b))) - rgb) * -rl;
+                }
+                r = rgb;
             }
-            // compose::adjust::range_lightness: towards the brightest channel when raised, the darkest when lowered.
-            let rl = clamp(dl, -1.0, 1.0);
-            if (rl > 0.0) {
-                rgb = rgb + (vec3(max(rgb.r, max(rgb.g, rgb.b))) - rgb) * rl;
-            } else if (rl < 0.0) {
-                rgb = rgb + (vec3(min(rgb.r, min(rgb.g, rgb.b))) - rgb) * -rl;
-            }
-            return rgb;
         }
         case 9: {                                                              // Vibrance
             // compose::adjust::vibrance_px: linear light (transfer p0.z), Vibrance (p0.x, boost
@@ -733,24 +746,26 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
                 l = clamp(vec3(g) + (1.0 + p0.y) * (l - vec3(g)), vec3(0.0), vec3(p0.w));
             }
             l = clamp(l, vec3(0.0), vec3(p0.w));
-            return vec3(t_encode(l.r, p0.z), t_encode(l.g, p0.z), t_encode(l.b, p0.z));
+            r = vec3(t_encode(l.r, p0.z), t_encode(l.g, p0.z), t_encode(l.b, p0.z));
         }
         case 10: {                                                             // Channel mixer (32-bit unclipped)
             let lo = select(0.0, -F32_MAX, hdr);
             let hi = select(1.0, F32_MAX, hdr);
-            let r = clamp(dot(p0.xyz, c) + p0.w, lo, hi);
-            if (p3.x > 0.5) { return vec3(r); }
-            return vec3(r, clamp(dot(p1.xyz, c) + p1.w, lo, hi), clamp(dot(p2.xyz, c) + p2.w, lo, hi));
+            let mix0 = clamp(dot(p0.xyz, c) + p0.w, lo, hi);
+            if (p3.x > 0.5) { r = vec3(mix0); }
+            else { r = vec3(mix0, clamp(dot(p1.xyz, c) + p1.w, lo, hi), clamp(dot(p2.xyz, c) + p2.w, lo, hi)); }
         }
         case 11: {                                                             // Photo filter
             // compose::adjust::photo_filter_matrix (rows p0..p2) in linear light, then SetLum.
             // 32-bit samples are linear already and stay unclipped.
-            if (hdr) { return vec3(dot(p0.xyz, c), dot(p1.xyz, c), dot(p2.xyz, c)); }
-            let g = p3.y;
-            let lin = vec3(t_decode(c.r, g), t_decode(c.g, g), t_decode(c.b, g));
-            var f = vec3(t_encode(dot(p0.xyz, lin), g), t_encode(dot(p1.xyz, lin), g), t_encode(dot(p2.xyz, lin), g));
-            if (p3.x > 0.5) { f = set_lum(f, lum(c), 1.0); }
-            return clamp(f, vec3(0.0), vec3(1.0));
+            if (hdr) { r = vec3(dot(p0.xyz, c), dot(p1.xyz, c), dot(p2.xyz, c)); }
+            else {
+                let g = p3.y;
+                let lin = vec3(t_decode(c.r, g), t_decode(c.g, g), t_decode(c.b, g));
+                var f = vec3(t_encode(dot(p0.xyz, lin), g), t_encode(dot(p1.xyz, lin), g), t_encode(dot(p2.xyz, lin), g));
+                if (p3.x > 0.5) { f = set_lum(f, lum(c), 1.0); }
+                r = clamp(f, vec3(0.0), vec3(1.0));
+            }
         }
         case 12: {                                                             // Black & White
             // compose::adjust::black_white_gray: grey + secondary + primary parts, weighted.
@@ -765,26 +780,28 @@ fn adjust(c: vec3<f32>) -> vec3<f32> {
             // 32-bit: superwhites stay, up to Photoshop's 16
             let g = clamp(mn + (mid - mn) * w[secondary] / 100.0 + (mx - mid) * w[primary] / 100.0, 0.0, select(1.0, 16.0, hdr));
             if (p1.z > 0.5) {
-                if (hdr) { return set_lum(p2.rgb, g, F32_MAX); }                // 32-bit: nothing clips at 1
-                return clamp(set_lum(p2.rgb, g, 1.0), vec3(0.0), vec3(1.0));   // Color blend of the tint
+                if (hdr) { r = set_lum(p2.rgb, g, F32_MAX); }                    // 32-bit: nothing clips at 1
+                else { r = clamp(set_lum(p2.rgb, g, 1.0), vec3(0.0), vec3(1.0)); } // Color blend of the tint
+            } else {
+                r = vec3(g);
             }
-            return vec3(g);
         }
         case 13: {                                                             // Gradient map (driven by the W3C luminosity)
             var t = lum(c);
             if (p0.x > 0.5) { t = 1.0 - t; }
             var o = vec3(lut(0, t), lut(1, t), lut(2, t));
             if (p0.y > 0.5) { o = clamp(o + bayer4(adj_px) / 255.0, vec3(0.0), vec3(1.0)); }
-            return o;
+            r = o;
         }
-        case 15: { return selective_color(c, p0.x > 0.5); }                       // Selective color
+        case 15: { r = selective_color(c, p0.x > 0.5); }                       // Selective color
         case 16: {                                                             // Color lookup (3D LUT)
             var o = color_lookup(c, i32(p0.x), p0.y > 0.5);
             if (p0.z > 0.5) { o = clamp(o + bayer4(adj_px) / 255.0, vec3(0.0), vec3(1.0)); }
-            return o;
+            r = o;
         }
-        default: { return c; }
+        default: { r = c; }
     }
+    return r;
 }
 
 // ---- fills ----------------------------------------------------------------------------------
@@ -1218,25 +1235,28 @@ fn fx_composite(d: vec2<i32>, dst: vec4<f32>, s: vec4<f32>) -> vec4<f32> {
 fn fs_fxinit(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
     let c = textureLoad(tex_a, p, 0);
+    // One exit, as in `blend_channel` (FXC X3507).
+    var r: vec4<f32>;
     switch op.kind {
-        case 1: { return vec4(c.rgb, 1.0); }
-        case 2: { return vec4(c.rgb, select(0.0, op.opacity, c.a > INSIDE_EPS)); }
-        case 3: { return vec4(c.rgb, c.a * min(textureLoad(tex_b, p, 0).a, 1.0)); }
+        case 1: { r = vec4(c.rgb, 1.0); }
+        case 2: { r = vec4(c.rgb, select(0.0, op.opacity, c.a > INSIDE_EPS)); }
+        case 3: { r = vec4(c.rgb, c.a * min(textureLoad(tex_b, p, 0).a, 1.0)); }
         case 4: {
             let a = textureLoad(tex_b, p, 0).a;
             let s = textureLoad(tex_c, p, 0);
-            if (s.a <= 0.0 || a <= INSIDE_EPS) { return c; }
-            return fx_composite(doc_px(p), c, vec4(s.rgb, op.opacity * min(s.a / a, 1.0)));
+            if (s.a <= 0.0 || a <= INSIDE_EPS) { r = c; }
+            else { r = fx_composite(doc_px(p), c, vec4(s.rgb, op.opacity * min(s.a / a, 1.0))); }
         }
         case 5: {
             let a = textureLoad(tex_b, p, 0).a;
-            if (a <= INSIDE_EPS) { return vec4(c.rgb, 0.0); }
-            return vec4(c.rgb, op.opacity * min(c.a / a, 1.0));
+            if (a <= INSIDE_EPS) { r = vec4(c.rgb, 0.0); }
+            else { r = vec4(c.rgb, op.opacity * min(c.a / a, 1.0)); }
         }
-        case 6: { return vec4(0.0, c.a, 0.0, 0.0); }
-        case 7: { return vec4(c.rgb, max(c.a, map_value(doc_px(p), 0.0))); }
-        default: { return vec4(c.rgb, c.a * op.opacity); }
+        case 6: { r = vec4(0.0, c.a, 0.0, 0.0); }
+        case 7: { r = vec4(c.rgb, max(c.a, map_value(doc_px(p), 0.0))); }
+        default: { r = vec4(c.rgb, c.a * op.opacity); }
     }
+    return r;
 }
 
 // effects::outline_share: an outside stroke's share of an edge pixel the outline covers `cov` of,
@@ -1485,7 +1505,8 @@ fn fs_mglow(in: VOut) -> @location(0) vec4<f32> {
 }
 
 // Last step of a coverage map: p0 = (|A - B| (satin), 1 - v (1: before the contour, 2: after it,
-// as a centre-source inner glow), contour (LUT row 0), × shape (`layer_tex`)).
+// as a centre-source inner glow), contour (LUT row 0), × shape (`layer_tex`)); p1.x = Noise
+// amount (`effects::noise`: speckle scaled by the coverage, hashed from document coordinates).
 @fragment
 fn fs_mfinish(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
@@ -1494,6 +1515,9 @@ fn fs_mfinish(in: VOut) -> @location(0) vec4<f32> {
     if (op.p0.y > 0.5 && op.p0.y < 1.5) { v = 1.0 - v; }
     if (op.p0.z > 0.5) { v = lut(0, v); }
     if (op.p0.y > 1.5) { v = 1.0 - v; }
+    if (op.p1.x > 0.0 && v > 0.0) {
+        v = clamp(v * (1.0 + (dissolve_noise(doc_px(p)) - 0.5) * 2.0 * op.p1.x), 0.0, 1.0);
+    }
     if (op.p0.w > 0.5) { v = v * textureLoad(layer_tex, p, 0).r; }
     return mout(v);
 }
@@ -1512,12 +1536,11 @@ fn fs_mbevelh(in: VOut) -> @location(0) vec4<f32> {
     let soft = op.p0.z > 0.5;
     switch i32(op.p0.x) {
         case 0: {
-            if (soft) {
-                h = select((size + 2.0) / ramp, 1.0 - clamp((dout + 0.5) / ramp, 0.0, 1.0), dout > 0.0);
-            } else {
-                let top = (size + 2.0) / ramp;
-                h = select(top, clamp((size + 1.5 - dout) / ramp, 0.0, top), dout > 0.0);
-            }
+            h = chisel_outer(size, dout, soft);
+        }
+        // Stroke Emboss: the outer ramp beyond the edge, the inner one continuing from its top.
+        case 3: {
+            h = chisel_outer(size, dout, soft) + max(chisel_inner(size, din, soft) - chisel_inner(size, 0.5, soft), 0.0);
         }
         case 1: {
             let half = size / 2.0 + 0.5;
@@ -1528,18 +1551,39 @@ fn fs_mbevelh(in: VOut) -> @location(0) vec4<f32> {
             }
         }
         default: {
-            if (soft) {
-                h = select(0.0, clamp((din + 1.5) / ramp, 0.0, (size + 2.0) / ramp), din > 0.0);
-            } else {
-                h = select(0.0, clamp((din + 0.5) / ramp, 0.0, 1.0), din > 0.0);
-            }
+            h = chisel_inner(size, din, soft);
         }
     }
     return mout(h);
 }
 
+// `effects::bevel_chisel_h` for an outer bevel.
+fn chisel_outer(size: f32, dout: f32, soft: bool) -> f32 {
+    let ramp = size + 1.0;
+    if (soft) {
+        return select((size + 2.0) / ramp, 1.0 - clamp((dout + 0.5) / ramp, 0.0, 1.0), dout > 0.0);
+    }
+    let top = (size + 2.0) / ramp;
+    return select(top, clamp((size + 1.5 - dout) / ramp, 0.0, top), dout > 0.0);
+}
+
+// `effects::bevel_chisel_h` for an inner bevel.
+fn chisel_inner(size: f32, din: f32, soft: bool) -> f32 {
+    let ramp = size + 1.0;
+    if (soft) {
+        return select(0.0, clamp((din + 1.5) / ramp, 0.0, (size + 2.0) / ramp), din > 0.0);
+    }
+    return select(0.0, clamp((din + 0.5) / ramp, 0.0, 1.0), din > 0.0);
+}
+
+fn rb(p: vec2<i32>) -> f32 {
+    if (inside(p, chunk.size)) { return textureLoad(tex_b, p, 0).r; }
+    return 0.0;
+}
+
 // Bevel shading of the blurred height map A over shape S (`layer_tex`): p0 = light vector,
-// sin(altitude); p1 = (depth, outer, shadow (else highlight), contour (LUT row 0)).
+// sin(altitude); p1 = (depth, outer, shadow (else highlight), contour (LUT row 0)); p3 = (outer
+// chisel, B is the bevel's own reach).
 @fragment
 fn fs_mbevelshade(in: VOut) -> @location(0) vec4<f32> {
     let p = local(in.pos);
@@ -1547,11 +1591,18 @@ fn fs_mbevelshade(in: VOut) -> @location(0) vec4<f32> {
     // effects::bevel_maps' on_bevel: the height above BEVEL_H_EPS (emboss styles: or a
     // 4-neighbour's).
     var hmax = ra(p);
+    // p3.y: B holds the height before a contour or texture (`effects::bevel_height`'s reach),
+    // which must be raised too.
+    var rmax = 1.0;
+    if (op.p3.y > 0.5) { rmax = rb(p); }
     // p3.x: an outer chisel bevel, which also reaches one pixel past its ramp.
     if (op.p1.y > 1.5 || op.p3.x > 0.5) {
         hmax = max(max(hmax, max(ra(p + vec2(1, 0)), ra(p - vec2(1, 0)))), max(ra(p + vec2(0, 1)), ra(p - vec2(0, 1))));
+        if (op.p3.y > 0.5) {
+            rmax = max(max(rmax, max(rb(p + vec2(1, 0)), rb(p - vec2(1, 0)))), max(rb(p + vec2(0, 1)), rb(p - vec2(0, 1))));
+        }
     }
-    let outside = select(0.0, 1.0, s < 1.0 - INSIDE_EPS && hmax > 1e-5);
+    let outside = select(0.0, 1.0, s < 1.0 - INSIDE_EPS && hmax > 1e-5 && rmax > 1e-5);
     // p1.y: 0 inside (× alpha), 1 under the edge and outside (outer bevel), 2 / 3 emboss / pillow
     // emboss (inside where the shape is, plus the outside half, flipped for pillow, × 1 − alpha).
     if (op.p1.y < 0.5) { return mout(bevel_part(p, op.p1.x, s)); }
@@ -1595,9 +1646,21 @@ fn fs_mbeveltex(in: VOut) -> @location(0) vec4<f32> {
     return mout(textureLoad(tex_a, p, 0).r + op.p0.x * l);
 }
 
-// Stroke band from a distance map: clamp(width + 0.5 - d), p0.x = width.
+// Stroke band from a distance map: clamp(width + 0.5 - d), p0.x = width. p0.y (Stroke Emboss's
+// regions, `effects::stroke_emboss_maps`): 1 = the band over the shape S (`layer_tex`) × its
+// alpha, 2 = the band beyond it × (1 − alpha).
 @fragment
 fn fs_mstroke(in: VOut) -> @location(0) vec4<f32> {
-    let d = textureLoad(tex_a, local(in.pos), 0).r;
-    return mout(clamp(op.p0.x + 0.5 - d, 0.0, 1.0));
+    let p = local(in.pos);
+    let d = textureLoad(tex_a, p, 0).r;
+    var v = clamp(op.p0.x + 0.5 - d, 0.0, 1.0);
+    if (op.p0.y > 0.5) {
+        let a = clamp(textureLoad(layer_tex, p, 0).r, 0.0, 1.0);
+        if (op.p0.y < 1.5) {
+            v = select(0.0, v * a, a > INSIDE_EPS);
+        } else {
+            v = v * (1.0 - a);
+        }
+    }
+    return mout(v);
 }

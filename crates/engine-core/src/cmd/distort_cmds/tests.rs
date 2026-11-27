@@ -474,6 +474,28 @@ fn unlocked_or_position_locked_smart_objects_take_distortions() {
     }
 }
 
+/// Content outside every plane (a dieline's glue tab between two faces) follows the nearest
+/// plane past its edge and can land on another plane. It goes underneath, as in Photoshop: the
+/// face keeps its own pixels instead of the tab covering it.
+#[test]
+fn content_outside_the_planes_draws_under_the_planes() {
+    let fmt = PixelFormat::new(photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::F32, true);
+    let mut surf = Surface::new(fmt);
+    // Red faces at x 0..40 and 60..100, a grey tab between them.
+    surf.fill_rect(Rect::new(0, 0, 40, 20), &[1.0, 0.0, 0.0, 1.0]);
+    surf.fill_rect(Rect::new(40, 0, 60, 20), &[0.5, 0.5, 0.5, 1.0]);
+    surf.fill_rect(Rect::new(60, 0, 100, 20), &[1.0, 0.0, 0.0, 1.0]);
+    let quad = |x0: f64, x1: f64| [[x0, 0.0], [x1, 0.0], [x1, 20.0], [x0, 20.0]];
+    // The left face stays; the right one moves 20 px left, so the tab's right half (nearest the
+    // right face) is carried onto x 30..40 of the left face.
+    let planes = [Plane { src: quad(0.0, 40.0), dst: quad(0.0, 40.0) }, Plane { src: quad(60.0, 100.0), dst: quad(40.0, 80.0) }];
+    let out = perspective_surface(&surf, &planes, Interp::Bilinear);
+    for x in [2, 20, 33, 36, 45, 60, 77] {
+        let px = out.read_region(Rect::new(x, 10, x + 1, 11));
+        assert!(px[0] > 0.95 && px[1] < 0.05, "x {x}: the face shows, not the tab: {px:?}");
+    }
+}
+
 #[test]
 fn a_stored_puppet_mesh_is_drawn_while_its_pins_hold() {
     // A Photoshop file's Puppet Warp carries its solved mesh: it is drawn as it is (here a whole

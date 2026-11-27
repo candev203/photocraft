@@ -7,7 +7,9 @@
 //!   has its pen sample.
 //! - **Windows** ([`windows::Monitor`]): thread-local message hooks inspect `WM_POINTER*`
 //!   messages on the UI thread to read `PEN_FLAG_BARREL` and the eraser end (`PEN_FLAG_INVERTED`)
-//!   from `GetPointerPenInfo`, which winit 0.30 drops by mapping pen inputs to touch events.
+//!   from `GetPointerPenInfo`, which winit 0.30 drops by mapping pen inputs to touch events. The
+//!   queue hook also tells the numeric keypad's Enter from the main one (`WM_KEYDOWN`'s
+//!   extended-key flag), which winit reports as the same key.
 //! - **Windows WinTab** ([`wintab`]): with Windows Ink disabled for the tablet, a WinTab 1.4
 //!   system context on PhotoCraft's window supplies pressure, tilt, rotation and the eraser end.
 //!   The vendor driver still moves the cursor; [`wintab::poll`] is called once per frame.

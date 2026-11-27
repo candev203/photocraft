@@ -417,7 +417,13 @@ impl Para<'_> {
         let (trailing_tabs, trailing_growth) = self.apply_tab_stops(&slots, &mut kern_px, f.index);
         let line_kern: f32 = kern_px.iter().sum::<f32>() - trailing_tabs;
         let growth = if self.env.path_range.is_some() { slots.iter().map(|s| s.growth).sum::<f32>() - trailing_growth } else { 0.0 };
-        let dx = self.line_start(f, m.offset, adv, line_kern + growth);
+        // Photoshop aligns point text by its whole line, trailing spaces and tabs included, so
+        // typing a space after centred text moves it left by half the space (box lines hang them).
+        let dx = if env.wraps {
+            self.line_start(f, m.offset, adv, line_kern + growth)
+        } else {
+            self.line_start(f, m.offset, m.advance, line_kern + trailing_tabs + growth)
+        };
         let lc = LineCtx { dx, baseline: f.baseline, slots: &slots, kern_px: &kern_px, line_index: out.lines.len() };
         let (g0, c0) = (out.glyphs.len(), out.clusters.len());
         let mut state = LineState { cursors: kern_cursors(line, &slots), seen_runs: Vec::new(), vinfo: Vec::new(), extra: 0.0 };

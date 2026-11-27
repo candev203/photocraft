@@ -25,10 +25,19 @@ fn siblings<'a>(doc: &'a Document, path: &[usize]) -> Option<(&'a [Layer], usize
 }
 
 /// The layer `delta` slots above (+) or below (−) `id` among its siblings.
-fn neighbour(doc: &Document, id: LayerId, delta: isize) -> Option<&Layer> {
+pub(crate) fn neighbour(doc: &Document, id: LayerId, delta: isize) -> Option<&Layer> {
     let path = doc.path_of(id)?;
     let (list, idx) = siblings(doc, &path)?;
     list.get(idx.checked_add_signed(delta)?)
+}
+
+/// The layers Create Clipping Mask clips when several layers are selected (`selected`), as in
+/// Photoshop: each one clips to the layer below it, the lowest selected one too, so with three
+/// adjacent layers selecting the top two clips both to the third. A selected layer with nothing
+/// below it in its list (the bottom of the document or of a group) can't clip and is left out;
+/// the selected layers above it then clip to it.
+pub fn create_targets(doc: &Document, selected: &[LayerId]) -> Vec<LayerId> {
+    selected.iter().copied().filter(|&id| neighbour(doc, id, -1).is_some()).collect()
 }
 
 /// The clip group `id` belongs to, base first, when it has one (a clipped layer, or a base with

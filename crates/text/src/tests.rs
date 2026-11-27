@@ -358,6 +358,26 @@ fn horizontal_scale_breaks_paragraph_lines_at_the_scaled_width() {
     }
 }
 
+/// Photoshop centres point text by the whole line: a trailing space moves the ink left by half
+/// the space's width, and right-aligned text by the whole width.
+#[test]
+fn point_text_alignment_counts_trailing_spaces() {
+    let mut e = TextEngine::new();
+    let lay = |e: &mut TextEngine, s: &str, align: TextAlign| e.layout(&with_para(point(s, 20.0), ParagraphStyle { align, ..Default::default() }), 72.0);
+    for align in [TextAlign::Center, TextAlign::Right] {
+        let plain = lay(&mut e, "Width", align);
+        let spaced = lay(&mut e, "Width   ", align);
+        let (a, b) = (&plain.lines[0], &spaced.lines[0]);
+        assert!(b.x0 < a.x0 - 1.0, "{align:?}: trailing spaces move the line: {a:?} {b:?}");
+        assert!(((b.x1 - b.x0) - (a.x1 - a.x0)).abs() < 0.01, "{align:?}: ink extent unchanged");
+        let space = plain.lines[0].x0 - spaced.lines[0].x0;
+        let right = lay(&mut e, "Width   ", TextAlign::Right).lines[0].x0 - lay(&mut e, "Width", TextAlign::Right).lines[0].x0;
+        if align == TextAlign::Center {
+            assert!((space * 2.0 + right).abs() < 0.01, "centre moves by half: {space} vs {right}");
+        }
+    }
+}
+
 #[test]
 fn alignment_point_and_box() {
     let mut e = TextEngine::new();

@@ -3,12 +3,16 @@
 //! * [`close_loops`]: a stroke drawn around an object also removes what it encloses (every pixel
 //!   that can't reach the grid's border without crossing the stroke).
 //! * [`dilate`]: the hole grows by a few pixels so an object's soft edge and halo go with it.
+//! * [`extend_to_object`]: the hole grows over what is left of the object the stroke missed.
 //! * [`remove_with`]: the hole is completed by [`crate::nonlocal::complete_with`] (patch-based,
 //!   with texture features so the fill keeps the grain of its surroundings, thin wires included).
 //! * [`hole_radius`]: how thick a hole is, which sets how many scales the completion uses.
 //!
 //! Buffers are interleaved `w × h × ch` normalised floats (any model/depth) with `w × h` masks;
 //! deterministic.
+
+mod object;
+pub use object::extend_to_object;
 
 use crate::nonlocal::{Params, complete_with};
 use crate::poisson::membrane_fill_with;

@@ -1,11 +1,18 @@
 use super::paths::{same_file, write_file};
-use super::{Document, EngineError, Layer, LayerContent, Result, Session, Value, f64_param, flattened_checked, json, str_param};
+use super::{Document, EngineError, Layer, LayerContent, Result, Session, Value, extension, f64_param, flattened_checked, json, str_param};
 
 /// Whether saving `doc` as a TIFF writes Photoshop layer data (anything beyond a lone
 /// Background layer). The UI asks before such a save when the "ask before saving layered TIFF"
 /// preference is on; see `photocraft_io::tiff_layers`.
 pub fn tiff_would_write_layers(doc: &Document) -> bool {
     photocraft_io::tiff_layers::would_write_layers(doc)
+}
+
+/// Whether File › Save may write `doc` back to its own TIFF at `path`, as Photoshop does: a TIFF
+/// saved with its layers keeps the whole document (see `photocraft_io::tiff_layers::holds`).
+/// Not part of [`holds`]: a headless save writes TIFF flat unless asked for its layers.
+pub fn tiff_holds_at(doc: &Document, path: &str) -> bool {
+    matches!(extension(path).as_deref(), Some("tif" | "tiff")) && photocraft_io::tiff_layers::holds(doc)
 }
 
 /// What a headless save writes beyond the format: JPEG quality and format, TIFF layers, Targa

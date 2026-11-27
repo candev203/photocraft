@@ -1,5 +1,5 @@
 //! #5473 in the app: a focused value field takes the wheel over the canvas, which neither pans
-//! nor zooms with it.
+//! nor zooms with it; a field that only has the pointer over it doesn't take the wheel.
 
 use egui::accesskit::Role;
 use egui::vec2;
@@ -10,10 +10,10 @@ use serde_json::json;
 use crate::PhotocraftApp;
 use crate::state::Tool;
 
-fn harness() -> Harness<'static, Box<PhotocraftApp>> {
+fn harness() -> Harness<'static, PhotocraftApp> {
     let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_eframe(move |cc| {
         PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
-        let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), photocraft_engine::Session::new(), crate::Services::default());
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
         app.run("file.new", json!({"width": 64, "height": 48})).unwrap();
         app.ui.tool = Tool::Brush;
         app
@@ -23,11 +23,11 @@ fn harness() -> Harness<'static, Box<PhotocraftApp>> {
 }
 
 /// The value field showing `value`: the options bar's Smoothing is the brush's only one at 10.
-fn field<'a>(h: &'a Harness<'_, Box<PhotocraftApp>>, value: &str) -> egui_kittest::Node<'a> {
+fn field<'a>(h: &'a Harness<'_, PhotocraftApp>, value: &str) -> egui_kittest::Node<'a> {
     h.query_all_by_role(Role::SpinButton).find(|n| n.value().as_deref() == Some(value)).unwrap()
 }
 
-fn wheel(h: &mut Harness<'_, Box<PhotocraftApp>>, at: egui::Pos2, lines: f32, modifiers: egui::Modifiers) {
+fn wheel(h: &mut Harness<'_, PhotocraftApp>, at: egui::Pos2, lines: f32, modifiers: egui::Modifiers) {
     h.hover_at(at);
     h.run_steps(1);
     h.event(egui::Event::MouseWheel {
@@ -41,29 +41,43 @@ fn wheel(h: &mut Harness<'_, Box<PhotocraftApp>>, at: egui::Pos2, lines: f32, mo
 }
 
 /// (zoom, centre) of the document's view.
-fn view(h: &Harness<'_, Box<PhotocraftApp>>) -> (f32, [f32; 2]) {
+fn view(h: &Harness<'_, PhotocraftApp>) -> (f32, [f32; 2]) {
     let v = &h.state().ui.views[0];
     (v.zoom, v.center)
 }
 
 #[test]
-fn the_wheel_over_a_field_steps_it_without_a_click() {
+fn a_focused_field_takes_the_wheel_over_the_canvas() {
     let mut h = harness();
+    let canvas = egui::pos2(640.0, 500.0);
     let before = view(&h);
-    let at = field(&h, "10").rect().center();
-    wheel(&mut h, at, 1.0, egui::Modifiers::NONE);
-    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("11")), "Smoothing stepped from 10 to 11");
-    wheel(&mut h, at, 1.0, egui::Modifiers::SHIFT);
-    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("21")), "Shift: ten a notch");
-    assert!(!field(&h, "21").is_focused(), "hovering doesn't put the cursor in the field");
-    assert_eq!(view(&h), before, "the canvas didn't move");
+    wheel(&mut h, canvas, -1.0, egui::Modifiers::NONE);
+    assert_ne!(view(&h), before, "without a focused field the wheel pans the canvas");
+    let before = view(&h);
+    field(&h, "10").click();
+    h.run();
+    wheel(&mut h, canvas, -2.0, egui::Modifiers::NONE);
+    assert_eq!(view(&h), before, "the canvas neither pans nor zooms");
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("8")), "Smoothing stepped from 10 to 8");
+    // ⌥/Alt + wheel is still the view's zoom.
+    wheel(&mut h, canvas, 1.0, egui::Modifiers::ALT);
+    assert_ne!(view(&h).0, before.0, "Alt + wheel zooms");
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("8")));
 }
 
-/// Frames a wheel event gets to play out (0.25 s each, the harness's default step). egui's wheel smoothing reaches
-/// 90 % in 0.1 s and takes the rest under one point at once, so the smoothed tail of a notch (about 50 points) ends
-/// within three frames even at a 0.1 s step; four leave one to spare: the view after
-/// them is the one the old forty left.
-const TAIL_STEPS: usize = 4;
+/// As in Photoshop, the wheel over a field the user hasn't clicked into leaves it alone.
+#[test]
+fn the_wheel_over_a_field_needs_a_click_first() {
+    let mut h = harness();
+    let at = field(&h, "10").rect().center();
+    wheel(&mut h, at, 1.0, egui::Modifiers::NONE);
+    wheel(&mut h, at, 1.0, egui::Modifiers::SHIFT);
+    assert!(!field(&h, "10").is_focused(), "hovering doesn't put the cursor in the field, nor step it");
+    field(&h, "10").click();
+    h.run();
+    wheel(&mut h, at, 1.0, egui::Modifiers::NONE);
+    assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("11")), "Smoothing stepped from 10 to 11");
+}
 
 /// How far a wheel of `delta` lines with `modifiers` over the canvas moves the view, a Smoothing
 /// field focused or not, once egui's smoothed scroll has run out. The field isn't stepped.
@@ -84,7 +98,7 @@ fn canvas_pan(focus: bool, delta: egui::Vec2, modifiers: egui::Modifiers) -> (f3
         phase: egui::TouchPhase::Move,
         modifiers,
     });
-    h.run_steps(TAIL_STEPS);
+    h.run_steps(40);
     assert!(h.query_all_by_role(Role::SpinButton).any(|n| n.value().as_deref() == Some("10")), "focus {focus}: the field wasn't stepped");
     let after = view(&h);
     (after.0 / before.0, [after.1[0] - before.1[0], after.1[1] - before.1[1]])

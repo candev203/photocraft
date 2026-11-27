@@ -1,6 +1,7 @@
 use super::*;
 
 mod filter_mask_paint;
+mod moved_filters;
 mod selection;
 mod source_flatten;
 mod stack_cache;
@@ -225,12 +226,21 @@ fn empty_layer_cannot_be_converted() {
 }
 
 #[test]
-fn convert_to_smart_object_is_disabled_for_a_layer_that_is_already_smart() {
+fn convert_to_smart_object_nests_a_smart_object_with_its_mask() {
+    // As in Photoshop, a smart object converts again: it nests inside a new one, taking its
+    // mask with it, and the document looks the same.
     let mut s = session(8);
     paint(&mut s);
+    let inner = convert(&mut s);
+    s.execute("layer.layerMask.revealAll", json!({})).unwrap();
+    let before = flat(&s);
     assert!(s.is_enabled("layer.smartObjects.convertToSmartObject"));
-    convert(&mut s);
-    assert!(!s.is_enabled("layer.smartObjects.convertToSmartObject"));
+    let outer = convert(&mut s);
+    assert_ne!(outer, inner);
+    assert!(active_layer(&s).mask.is_none(), "the mask moves inside with the smart object");
+    assert!(matches!(active_layer(&s).content, LayerContent::Smart(_)));
+    assert!(s.active().unwrap().doc.layer(LayerId(inner)).is_none());
+    assert_eq!(max_diff(&flat(&s), &before), 0.0);
 }
 
 #[test]
@@ -1553,6 +1563,59 @@ fn clouds_and_fibers_move_with_the_smart_object() {
             }
         }
     }
+}
+/// #8925: a smart object's source box is read once per source (later asks come from memory, as
+/// snapping asks for every smart object's), and read again when the source is replaced.
+#[test]
+fn source_box_is_remembered_per_source() {
+    let smart = |w: u32, h: u32| {
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 64, "height": 48, "background": "transparent"})).unwrap();
+        s.execute("select.rect", json!({"x": 0, "y": 0, "width": w, "height": h})).unwrap();
+        s.execute("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        s.execute("select.deselect", json!({})).unwrap();
+        s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+        let st = s.active().unwrap();
+        let LayerContent::Smart(sm) = &st.doc.layer(st.active_layer.unwrap()).unwrap().content else { panic!("a smart object") };
+        (st.doc.clone(), sm.clone())
+    };
+    let (doc, mut sm) = smart(20, 10);
+    let (_, other) = smart(30, 6);
+    let first = source_box(&doc, &sm).unwrap();
+    assert_eq!(source_box(&doc, &sm), Some(first));
+    let SmartSource::Embedded { bytes, .. } = &sm.source else { panic!("embedded") };
+    let held = BOX_CACHE.lock().unwrap().iter().any(|e| e.held.first().and_then(|w| w.upgrade()).is_some_and(|a| Arc::ptr_eq(&a, bytes)));
+    assert!(held, "remembered");
+    sm.source = other.source.clone();
+    let replaced = source_box(&doc, &sm).unwrap();
+    assert_ne!(replaced, first, "new contents, read again");
+    assert_eq!(replaced, source_box(&doc, &other).unwrap());
+}
+
+/// Opening a document warms the smart objects' source boxes on a worker, so the first Move press
+/// (its Smart Guides ask for every smart object's frame) reads none of their sources.
+#[test]
+fn warming_reads_every_smart_objects_source_box_ahead() {
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width": 64, "height": 48, "background": "transparent"})).unwrap();
+    s.execute("select.rect", json!({"x": 0, "y": 0, "width": 12, "height": 9})).unwrap();
+    s.execute("edit.fill", json!({"color": "#00ff00"})).unwrap();
+    s.execute("select.deselect", json!({})).unwrap();
+    s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    let st = s.active().unwrap();
+    let doc = st.doc.clone();
+    let LayerContent::Smart(sm) = &doc.layer(st.active_layer.unwrap()).unwrap().content else { panic!("a smart object") };
+    let SmartSource::Embedded { bytes, .. } = &sm.source else { panic!("embedded") };
+    let held = || BOX_CACHE.lock().unwrap().iter().any(|e| e.held.first().and_then(|w| w.upgrade()).is_some_and(|a| Arc::ptr_eq(&a, bytes)));
+    BOX_CACHE.lock().unwrap().retain(|e| !e.held.first().and_then(|w| w.upgrade()).is_some_and(|a| Arc::ptr_eq(&a, bytes)));
+    assert!(!held());
+    std::thread::spawn({
+        let doc = doc.clone();
+        move || warm_source_boxes(&doc)
+    })
+    .join()
+    .unwrap();
+    assert!(held(), "read on the worker");
 }
 
 /// The native-source digest cache keys by allocation without keeping sources alive, never

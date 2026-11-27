@@ -17,7 +17,7 @@
 //!
 //! The built-in groups are our own (clean-room): colours, styles and shapes were designed here,
 //! not copied from Photoshop's presets. User edits persist with the preferences document: see
-//! [`PresetState::to_json`] (saved under `"presets"` by [`SavedPrefsExt::prefs_to_json`](crate::prefs::SavedPrefsExt::prefs_to_json)).
+//! [`PresetState::to_json`] (saved under `"presets"` by [`Session::prefs_to_json`]).
 
 pub mod clone_source;
 pub mod gradients;
@@ -32,7 +32,6 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use craft_tracked::Tracked;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -92,8 +91,8 @@ pub struct PresetState {
     #[plain_data(assume = "JSON values: plain data")]
     pub layer_defaults: BTreeMap<String, Value>,
     /// Swatches panel library.
-    #[plain_data(assume = "craft-color-ui swatch groups: plain values and strings")]
-    pub swatches: Vec<swatches::SwatchGroup>,
+    #[plain_data(assume = "swatch groups: plain values and strings")]
+    pub swatches: Vec<Group<swatches::Swatch>>,
     /// The user contour library of the Layer Style dialog (`layer.layerStyle.contours.*`).
     pub contours: Vec<photocraft_doc::Contour>,
 }
@@ -113,7 +112,7 @@ impl Default for PresetState {
             export_presets: Vec::new(),
             clone: Default::default(),
             layer_defaults: BTreeMap::new(),
-            swatches: craft::color_ui::palette::default_swatches(),
+            swatches: swatches::builtin(),
             contours: Vec::new(),
         }
     }
@@ -146,7 +145,7 @@ struct Persisted {
     custom_shapes: Option<Vec<crate::edit_menu_cmds::CustomShape>>,
     #[serde(default)]
     layer_defaults: Option<BTreeMap<String, Value>>,
-    swatches: Option<Vec<swatches::SwatchGroup>>,
+    swatches: Option<Vec<Group<swatches::Swatch>>>,
     // Read entry by entry: a bad contour must not discard the other presets.
     #[serde(default)]
     contours: Option<Value>,
@@ -174,28 +173,12 @@ impl PresetState {
     }
 }
 
-/// The session's presets: its [`PresetState`] (a session slot of this module) and restoring them.
-pub trait PresetsExt {
-    /// Window › Gradients, Patterns (groups), Styles, Shapes, Tool Presets and Clone Source, with
-    /// the revision every change moves (UIs key thumbnail caches on it).
-    fn presets(&self) -> &Tracked<PresetState>;
-    /// The presets, to change them.
-    fn presets_mut(&mut self) -> &mut Tracked<PresetState>;
+impl Session {
     /// Restore presets saved by [`PresetState::to_json`]. Missing or malformed sets keep their
     /// defaults (presets are never worth refusing to start over). Each set loads on its own: the
     /// shell writes back only the keys that changed, so one damaged set would otherwise discard
     /// every other set, saved document presets included, at each launch (#5602).
-    fn load_presets_json(&mut self, v: Value);
-}
-
-impl PresetsExt for Session {
-    fn presets(&self) -> &Tracked<PresetState> {
-        self.slot_or_default::<Tracked<PresetState>>()
-    }
-    fn presets_mut(&mut self) -> &mut Tracked<PresetState> {
-        self.slot_or_default_mut::<Tracked<PresetState>>()
-    }
-    fn load_presets_json(&mut self, v: Value) {
+    pub fn load_presets_json(&mut self, v: Value) {
         let Value::Object(mut m) = v else { return };
         fn take<T: serde::de::DeserializeOwned>(m: &mut serde_json::Map<String, Value>, key: &str) -> Option<T> {
             m.remove(key).filter(|v| !v.is_null()).and_then(|v| serde_json::from_value(v).ok())
@@ -212,18 +195,10 @@ impl PresetsExt for Session {
             export_presets: take(&mut m, "export_presets"),
             custom_shapes: take(&mut m, "custom_shapes"),
             layer_defaults: take(&mut m, "layer_defaults"),
-            swatches: {
-                if let Some(saved) = m.get_mut("swatches") {
-                    swatches::upgrade_saved(saved);
-                }
-                take(&mut m, "swatches")
-            },
+            swatches: take(&mut m, "swatches"),
             contours: take(&mut m, "contours"),
         };
-        if let Some(c) = p.custom_shapes {
-            self.edit_state.custom_shapes = c;
-        }
-        let st = &mut **self.presets_mut();
+        let st = &mut *self.presets;
         if let Some(g) = p.gradient {
             st.gradient = g;
         }
@@ -278,25 +253,28 @@ impl PresetsExt for Session {
         if let Some(e) = p.export_presets {
             st.export_presets = crate::export_preset_cmds::load(e);
         }
+        if let Some(c) = p.custom_shapes {
+            self.edit_state.custom_shapes = c;
+        }
         if let Some(d) = p.layer_defaults {
             st.layer_defaults = d;
         }
         if let Some(mut g) = p.swatches {
             // A hand-edited preferences file can't make the library unbounded.
             crate::swatch_cmds::cap_library(&mut g);
-            st.swatches = g;
+            self.presets.swatches = g;
         }
         if let Some(c) = p.contours.filter(Value::is_array) {
-            st.contours = crate::contour_lib_cmds::from_json(&c);
+            self.presets.contours = crate::contour_lib_cmds::from_json(&c);
         }
     }
-}
 
-/// Record a preset change: moves the presets' revision and marks the preferences document dirty
-/// so the shell persists it.
-pub(crate) fn presets_changed(s: &mut Session) {
-    s.presets_mut().edit(|_| ());
-    s.prefs.edit(|_| ());
+    /// Record a preset change: moves the presets' revision and marks the preferences document dirty
+    /// so the shell persists it.
+    pub(crate) fn presets_changed(&mut self) {
+        self.presets.edit(|_| ());
+        self.prefs.edit(|_| ());
+    }
 }
 
 // ------------------------------------------------------------------ shared helpers
@@ -328,45 +306,21 @@ pub(crate) fn req_str<'a>(p: &'a Value, k: &str, cmd: &str) -> Result<&'a str> {
 
 /// Locate a preset by name (optionally within `group`): (group index, item index).
 pub(crate) fn find<T: Named>(groups: &[Group<T>], name: &str, group: Option<&str>) -> Option<(usize, usize)> {
-    find_in(groups.iter().map(|g| (g.name.as_str(), g.items.iter().map(|i| i.name()))), name, group)
-}
-
-/// [`find`] over any list of `(group name, item names)`: the one lookup rule, for libraries whose
-/// groups are not a [`Group`].
-pub(crate) fn find_in<'a, I: IntoIterator<Item = &'a str>>(
-    groups: impl IntoIterator<Item = (&'a str, I)>,
-    name: &str,
-    group: Option<&str>,
-) -> Option<(usize, usize)> {
     groups
-        .into_iter()
+        .iter()
         .enumerate()
-        .filter(|(_, (g, _))| group.is_none_or(|n| *g == n))
-        .find_map(|(gi, (_, items))| items.into_iter().position(|i| i == name).map(|ii| (gi, ii)))
-}
-
-/// `base`, or `base {first}`, `base {first + 1}`… the first of them `taken` does not claim.
-fn numbered_name(base: &str, first: usize, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(base) {
-        return base.to_string();
-    }
-    (first..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
-}
-
-/// A preset name unique under `taken`: `base`, `base 2`, `base 3`…
-pub(crate) fn unique_name_by(base: &str, taken: impl Fn(&str) -> bool) -> String {
-    numbered_name(base, 2, taken)
-}
-
-/// A group name unique under `taken`: `base`, `base 1`, `base 2`…
-pub(crate) fn unique_group(base: &str, taken: impl Fn(&str) -> bool) -> String {
-    numbered_name(base, 1, taken)
+        .filter(|(_, g)| group.is_none_or(|n| g.name == n))
+        .find_map(|(gi, g)| g.items.iter().position(|i| i.name() == name).map(|ii| (gi, ii)))
 }
 
 /// `base`, or `base 2`, `base 3`… so names stay unique across all groups (Photoshop allows
 /// duplicates, but agents address presets by name).
 pub(crate) fn unique_name<T: Named>(groups: &[Group<T>], base: &str) -> String {
-    unique_name_by(base, |n| groups.iter().any(|g| g.items.iter().any(|i| i.name() == n)))
+    let taken = |n: &str| groups.iter().any(|g| g.items.iter().any(|i| i.name() == n));
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| format!("{base} {i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
 /// Index of `group` (created at the end when missing), or the first group (created as

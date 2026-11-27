@@ -520,7 +520,9 @@ fn defaults_take_the_plain_paths() {
     c.visible = false;
     assert!(!advanced_active(&l, std::slice::from_ref(&c)));
     l.effects.items = vec![overlay([1.0, 0.0, 0.0])];
-    assert!(advanced_active(&l, &[]), "blend interior with effects");
+    assert!(!advanced_active(&l, &[]), "blend interior is part of the effect pipeline, which the GPU mirrors");
+    l.advanced.transparency_shapes = false;
+    assert!(advanced_active(&l, &[]), "transparency shapes off with effects");
 }
 
 #[test]

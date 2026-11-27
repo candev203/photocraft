@@ -8,7 +8,6 @@
 //! document. Pixels are converted to the destination's colour profile (Color Settings' intent and
 //! black point compensation) and bit depth, as Photoshop converts dragged layers.
 
-use crate::color_cmds::ColorExt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -113,7 +112,7 @@ pub(crate) fn adapt_copies(s: &Session, copies: &mut Document, dest: &Document) 
     }
     if (copies.mode, &copies.icc_profile) != (dest.mode, &dest.icc_profile) {
         let profile = crate::color_cmds::document_profile(dest);
-        crate::color_cmds::convert_document(copies, &profile, s.color().settings.intent(), s.color().settings.bpc)?;
+        crate::color_cmds::convert_document(copies, &profile, s.color.settings.intent(), s.color.settings.bpc)?;
     }
     if copies.depth != dest.depth {
         crate::image_cmds::for_each_surface(&mut copies.layers, true, &mut |surf, _| {
@@ -300,6 +299,11 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
     let bounds = copies.layers.iter().filter_map(crate::layer_multi_cmds::layer_bounds).fold(Rect::EMPTY, |a, b| a.union(&b));
     let content = if bounds.is_empty() { sdoc.bounds() } else { bounds };
     adapt_copies(s, &mut copies, &ddoc)?;
+    // Smart objects naming files embedded in the source PSD take those files along: without
+    // them the copies only kept their pixels, and a PSD save lost their contents (Photoshop
+    // asked to relink them).
+    crate::edit_cmds::copy_linked_sources(&sdoc, &mut copies)?;
+    let linked = crate::edit_cmds::missing_linked_sources(&copies, &ddoc, "copy")?;
     // Placement: centred on the destination's canvas, centred on a point, or offset from where
     // the layers are in the source (default: the same canvas position).
     let (dx, dy) = if p.get("center").and_then(Value::as_bool).unwrap_or(false) {
@@ -319,6 +323,7 @@ fn copy_to_document(s: &mut Session, p: &Value) -> Result<Value> {
     let label = if ids.len() == 1 { "Duplicate Layer" } else { "Duplicate Layers" };
     let edited = s.edit(label, |doc, active| {
         doc.patterns.extend(patterns);
+        doc.metadata.psd_global_blocks.extend(linked);
         land_text_styles(doc, styles);
         let mut above = *active;
         let mut new = Vec::with_capacity(copies.layers.len());
@@ -391,6 +396,8 @@ pub(crate) fn duplicate_to_new_document(s: &mut Session, p: &Value) -> Result<Va
         }
         nd.layers.push(l);
     }
+    // The files embedded in the source PSD that the copies' smart objects name come along.
+    crate::edit_cmds::copy_linked_sources(&sdoc, &mut nd)?;
     // Contents ids belong to a document: fresh ones keep the copies independent of the
     // source while preserving sharing within the batch (as `adapt_copies` does).
     let mut contents = HashMap::new();

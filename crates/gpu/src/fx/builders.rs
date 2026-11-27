@@ -38,7 +38,7 @@ impl B {
         } else {
             self.spread_blur(src, (s.size, s.spread), inner, dx, dy)
         };
-        self.finish(m, None, false, &s.contour, inner, 0);
+        self.finish_shadow(m, &s.contour, s.noise, inner);
         1
     }
 
@@ -81,7 +81,7 @@ impl B {
             }
         };
         // The same transfer as the CPU's `glow_map`, reach cap included (#11361).
-        self.finish_glow(m, fx::glow_paint_lut(g, inner), inner, center);
+        self.finish_glow(m, fx::glow_paint_lut(g, inner), g.noise, inner, center);
         1
     }
 
@@ -99,26 +99,30 @@ impl B {
     }
 
     /// Bevel and Emboss stages: the height map with its contour, texture and soften, then the shading. Returns the number of maps written.
-    pub(super) fn bevel(&mut self, bv: &Bevel, light: &GlobalLight, patterns: &[Pattern], anchor: (f64, f64)) -> usize {
+    /// `stroke` is the layer's stroke effect, which a Stroke Emboss shades.
+    pub(super) fn bevel(&mut self, bv: &Bevel, light: &GlobalLight, patterns: &[Pattern], anchor: (f64, f64), stroke: Option<&StrokeFx>) -> usize {
         // bevel_maps: a height map, then highlight and shadow shading.
         let g = fx::bevel_geom(bv);
         let mut h = self.bevel_height(bv, &g);
+        let texture = bv.texture.as_ref().and_then(|t| photocraft_doc::pattern::find(patterns, &t.id, &t.name).filter(|p| p.is_paintable()).map(|p| (t, p)));
+        // `effects::bevel_height`'s reach: the height before a contour or texture, which can raise
+        // pixels beyond the bevel; only styles that paint outside the shape read it.
+        let mut reach = (g.paint != BevelPaint::Inner && (bv.contour.is_some() || texture.is_some())).then_some(h);
         if let Some(c) = &bv.contour {
             // Contour element: the height through `bevel_contour_lut`.
             let mut st = stage(Kernel::MFinish, Some(h), None, [0.0, 0.0, 1.0, 0.0], 0);
             st.lut = Some(Arc::new(fx::bevel_contour_lut(c)));
             h = self.push(st);
         }
-        if let Some(t) = &bv.texture
-            && let Some(pat) = photocraft_doc::pattern::find(patterns, &t.id, &t.name).filter(|p| p.is_paintable())
-        {
+        if let Some((t, pat)) = texture {
             let unit = if bv.depth.abs() > 1e-6 { (g.depth / bv.depth).abs().max(1e-3) } else { g.width.max(1.0) };
             h = self.bevel_texture(h, t, pat, unit, anchor);
         }
         if bv.soften >= 1.0 {
             h = self.conv(h, fx::tent_kernel(bv.soften));
+            reach = reach.map(|r| self.conv(r, fx::tent_kernel(bv.soften)));
         }
-        self.bevel_shading(h, bv, &g, light)
+        self.bevel_shading(h, reach, bv, &g, light, stroke)
     }
 
     /// The bevel's height map: a tent blur of the shape for Smooth, distance ramps for the chisel techniques.
@@ -126,7 +130,9 @@ impl B {
         if bv.technique == BevelTechnique::Smooth {
             return self.conv(In::Shape, fx::tent_kernel(g.width));
         }
+        // `fs_mbevelh`'s ramp: 0 outer, 1 emboss, 2 inner, 3 Stroke Emboss (both sides).
         let paint = match g.paint {
+            _ if g.stroke => 3.0,
             BevelPaint::Outer => 0.0,
             BevelPaint::Both => 1.0,
             BevelPaint::Inner => 2.0,
@@ -151,30 +157,60 @@ impl B {
         self.push(st)
     }
 
-    /// Highlight and shadow shading of height map `h` into maps 0 and 1. Returns 2.
-    fn bevel_shading(&mut self, h: In, bv: &Bevel, g: &BevelGeom, light: &GlobalLight) -> usize {
+    /// Highlight and shadow shading of height map `h` into maps 0 and 1 (Stroke Emboss: 0–1 over
+    /// the shape, 2–3 beyond it). `reach`: the bevel's own height, which also bounds the outside
+    /// when a contour or texture raised `h` beyond it. Returns the number of maps written.
+    fn bevel_shading(&mut self, h: In, reach: Option<In>, bv: &Bevel, g: &BevelGeom, light: &GlobalLight, stroke: Option<&StrokeFx>) -> usize {
         let (angle, altitude) = if bv.use_global_light { (light.angle, light.altitude) } else { (bv.angle, bv.altitude) };
         let (sa, ca) = angle.to_radians().sin_cos();
         let (se, ce) = altitude.to_radians().sin_cos();
         let lut = contour_lut(&bv.gloss_contour).map(Arc::new);
         // Region for `fs_mbevelshade`: 0 inside, 1 outside, 2 emboss, 3 pillow emboss.
         let region = match g.paint {
+            // Stroke Emboss: shaded as an inner bevel over its two regions.
+            _ if g.stroke => 0.0,
             BevelPaint::Inner => 0.0,
             BevelPaint::Outer => 1.0,
             BevelPaint::Both if g.pillow => 3.0,
             BevelPaint::Both => 2.0,
         };
         let outer_chisel = g.paint == BevelPaint::Outer && bv.technique != BevelTechnique::Smooth;
-        for (out, which) in [0.0, 1.0].into_iter().enumerate() {
-            let mut s = stage(Kernel::MBevelShade, Some(h), None, [ca * ce, -sa * ce, se, se], 1);
-            s.p1 = [g.depth, region, which, flag(lut.is_some())];
-            s.p3 = [flag(outer_chisel), 0.0, 0.0, 0.0];
-            s.lut = lut.clone();
-            s.s = Some(In::Shape);
-            s.out = Some(out);
-            self.stages.push(s);
+        let covers = if g.stroke { self.stroke_emboss_regions(stroke) } else { vec![In::Shape] };
+        let mut out = 0;
+        for cover in covers {
+            for which in [0.0, 1.0] {
+                let mut s = stage(Kernel::MBevelShade, Some(h), reach, [ca * ce, -sa * ce, se, se], 1);
+                s.p1 = [g.depth, region, which, flag(lut.is_some())];
+                s.p3 = [flag(outer_chisel), flag(reach.is_some()), 0.0, 0.0];
+                s.lut = lut.clone();
+                s.s = Some(cover);
+                s.out = Some(out);
+                out += 1;
+                self.stages.push(s);
+            }
         }
-        2
+        out
+    }
+
+    /// Stroke Emboss's regions (`effects::stroke_emboss_maps`): the stroke's band over the shape
+    /// (× alpha) and beyond it (× 1 − alpha); none without a stroke effect.
+    fn stroke_emboss_regions(&mut self, stroke: Option<&StrokeFx>) -> Vec<In> {
+        let (in_w, out_w) = stroke.map(stroke_widths).unwrap_or((0.0, 0.0));
+        let band = |b: &mut Self, kind: FieldKind, width: f32, side: f32| {
+            if width > 0.0 {
+                let d = b.field(kind, width);
+                let mut st = stage(Kernel::MStroke, Some(d), None, [width, side, 0.0, 0.0], 0);
+                st.s = Some(In::Shape);
+                b.push(st)
+            } else {
+                b.push(stage(Kernel::MStroke, Some(In::Shape), None, [-1.0e9, 0.0, 0.0, 0.0], 0))
+            }
+        };
+        let inner = band(self, FieldKind::StrokeInside, in_w, 1.0);
+        // The raster shape's outside field, as the CPU's (`build_maps`).
+        let kind = if fx::stroke_outside_exact(out_w) { FieldKind::StrokeOutsideExact } else { FieldKind::StrokeOutside };
+        let outer = band(self, kind, out_w, 2.0);
+        vec![inner, outer]
     }
 
     /// Stroke stages, the outside band into map 0 and the inside band into map 1. Returns 2.

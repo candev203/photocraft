@@ -44,7 +44,37 @@ fn whole(v: Option<&Value>, lo: f64, hi: f64) -> Option<J> {
 /// `image.adjustments.hueSaturation` params for an `HStr` filter; `None` when any part of it is
 /// not the observed layout.
 pub(super) fn import_params(f: &Descriptor) -> Option<J> {
-    if !f.class_id.is(CLASS) || f.items.iter().any(|(k, _)| !["presetKind", "Clrz", "Adjs"].iter().any(|n| k.is(n))) {
+    const ALLOWED: [&str; 21] = [
+        "presetKind",
+        "presetKindCustom",
+        "presetFileName",
+        "presetFile",
+        "presetFileGuid",
+        "presetType",
+        "preset",
+        "Vrsn",
+        "version",
+        "hasoptions",
+        "null",
+        "Clrz",
+        "Adjs",
+        "useLegacy",
+        "Nm  ",
+        "filterID",
+        "enab",
+        "savedSettings",
+        "target",
+        "GeneratedPreset",
+        "OriginalColors",
+    ];
+    let is_class = f.class_id.is(CLASS) || f.class_id.is("hueSaturation") || f.class_id.is("Hue/Saturation");
+    if !is_class || f.items.iter().any(|(k, _)| !ALLOWED.iter().any(|n| k.is(n))) {
+        return None;
+    }
+    // Photoshop 2025 adds `GeneratedPreset` (a flag) and `OriginalColors` (the six ranges' centre
+    // colours). Only Photoshop's defaults are known to change nothing: other colours keep the
+    // filter verbatim.
+    if !matches!(f.get("GeneratedPreset"), None | Some(Value::Boolean(_))) || f.get("OriginalColors").is_some_and(|v| !default_original_colors(v)) {
         return None;
     }
     let colorize = match f.get("Clrz") {
@@ -62,19 +92,32 @@ pub(super) fn import_params(f: &Descriptor) -> Option<J> {
     let mut seen_master = false;
     for e in entries {
         let Value::Descriptor(e) = e else { return None };
-        if e.items.iter().any(|(k, _)| !k.is("LclR") && !BOUNDS.iter().any(|n| k.is(n)) && !SETTINGS.iter().any(|(n, _)| k.is(n))) {
+        if e.items.iter().any(|(k, _)| {
+            !k.is("LclR")
+                && !k.is("localRange")
+                && !k.is("Nm  ")
+                && !k.is("null")
+                && !k.is("Vrsn")
+                && !BOUNDS.iter().any(|n| k.is(n))
+                && !SETTINGS.iter().any(|(n, _)| k.is(n))
+                && !["Hue ", "hue", "saturation", "lightness"].iter().any(|n| k.is(n))
+        }) {
             return None;
         }
+        let h_val = e.get("H   ").or_else(|| e.get("Hue ")).or_else(|| e.get("hue"));
+        let s_val = e.get("Strt").or_else(|| e.get("saturation"));
+        let l_val = e.get("Lght").or_else(|| e.get("lightness"));
+        let lclr_val = e.get("LclR").or_else(|| e.get("localRange"));
         let mut o = Map::new();
-        match e.get("LclR") {
+        match lclr_val {
             None => {
                 if std::mem::replace(&mut seen_master, true) {
                     return None;
                 }
                 let (hue, sat) = if colorize { ((0.0, 360.0), (0.0, 100.0)) } else { ((-180.0, 180.0), (-100.0, 100.0)) };
-                o.insert("hue".into(), whole(e.get("H   "), hue.0, hue.1)?);
-                o.insert("saturation".into(), whole(e.get("Strt"), sat.0, sat.1)?);
-                o.insert("lightness".into(), whole(e.get("Lght"), -100.0, 100.0)?);
+                o.insert("hue".into(), whole(h_val, hue.0, hue.1)?);
+                o.insert("saturation".into(), whole(s_val, sat.0, sat.1)?);
+                o.insert("lightness".into(), whole(l_val, -100.0, 100.0)?);
                 out.extend(o);
             }
             r => {
@@ -83,16 +126,32 @@ pub(super) fn import_params(f: &Descriptor) -> Option<J> {
                 if out.contains_key(key) {
                     return None;
                 }
-                o.insert("hue".into(), whole(e.get("H   "), -180.0, 180.0)?);
-                o.insert("saturation".into(), whole(e.get("Strt"), -100.0, 100.0)?);
-                o.insert("lightness".into(), whole(e.get("Lght"), -100.0, 100.0)?);
+                o.insert("hue".into(), whole(h_val, -180.0, 180.0)?);
+                o.insert("saturation".into(), whole(s_val, -100.0, 100.0)?);
+                o.insert("lightness".into(), whole(l_val, -100.0, 100.0)?);
                 let bounds: Option<Vec<J>> = BOUNDS.iter().map(|k| whole(e.get(k), -720.0, 720.0)).collect();
                 o.insert("range".into(), J::Array(bounds?));
                 out.insert(key.into(), J::Object(o));
             }
         }
     }
+    if !seen_master {
+        out.insert("hue".into(), json!(0));
+        out.insert("saturation".into(), json!(0));
+        out.insert("lightness".into(), json!(0));
+    }
     Some(J::Object(out))
+}
+
+/// Whether `OriginalColors` lists the six ranges' default centres (hue 0, 60 … 300, saturation
+/// 100, lightness 50), as Photoshop writes them.
+fn default_original_colors(v: &Value) -> bool {
+    let Value::List(colors) = v else { return false };
+    colors.len() == RANGES.len()
+        && colors.iter().zip((0..).step_by(60)).all(|(c, hue)| {
+            let Value::Descriptor(c) = c else { return false };
+            c.items.len() == 3 && [("H   ", hue), ("Strt", 100), ("Lght", 50)].iter().all(|(k, want)| matches!(c.get(k), Some(Value::Integer(i)) if i == want))
+        })
 }
 
 /// A number param of `o` (`default` when absent), finite.
@@ -276,6 +335,37 @@ mod tests {
         let c = filter_from_item(&item(fltr(true, vec![hst2(None, 200, 40, -10)])));
         assert_eq!(c.command, COMMAND);
         assert_eq!(c.params, json!({"colorize": true, "hue": 200, "saturation": 40, "lightness": -10}));
+    }
+
+    /// Photoshop 2025 (a leather mockup's `material` layer): `GeneratedPreset` and the six ranges'
+    /// default `OriginalColors` between `presetKind` and `Clrz`.
+    fn with_original_colors(colors: Vec<Value>) -> Descriptor {
+        let mut f = Descriptor::new(CLASS)
+            .with("presetKind", enumv("presetKindType", "presetKindCustom"))
+            .with("GeneratedPreset", Value::Boolean(false))
+            .with("OriginalColors", Value::List(colors))
+            .with("Clrz", Value::Boolean(false))
+            .with("Adjs", Value::List(vec![hst2(None, 0, -50, 0)]));
+        f.name = UnicodeString::new_nul("Hue/Saturation");
+        item(f)
+    }
+
+    fn original_color(h: i32, s: i32, l: i32) -> Value {
+        Value::Descriptor(Descriptor::new("OriginalColor").with("H   ", Value::Integer(h)).with("Strt", Value::Integer(s)).with("Lght", Value::Integer(l)))
+    }
+
+    #[test]
+    fn photoshop_2025_original_colors_are_editable() {
+        let defaults: Vec<Value> = (0..6).map(|i| original_color(i * 60, 100, 50)).collect();
+        let f = filter_from_item(&with_original_colors(defaults.clone()));
+        assert_eq!(f.command, COMMAND);
+        assert_eq!(f.params, json!({"colorize": false, "hue": 0, "saturation": -50, "lightness": 0}));
+        // Colours other than Photoshop's defaults may mean something we don't model: kept as is.
+        let mut moved = defaults.clone();
+        moved[2] = original_color(130, 100, 50);
+        assert_eq!(filter_from_item(&with_original_colors(moved)).command, UNSUPPORTED_FILTER);
+        assert_eq!(filter_from_item(&with_original_colors(defaults[..5].to_vec())).command, UNSUPPORTED_FILTER);
+        assert_eq!(filter_from_item(&with_original_colors(vec![Value::Integer(0); 6])).command, UNSUPPORTED_FILTER);
     }
 
     #[test]

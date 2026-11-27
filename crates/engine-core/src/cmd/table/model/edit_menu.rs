@@ -6,7 +6,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "edit.clear",
         "Clear",
         ["Edit"],
-        None,
+        Some("Delete"),
         r##"{"target":"mask"|{"color":i}|{"colors":[i,…]}?=Channels panel target,"layer":id|name?=active} (a targeted mask, channel or Quick Mask is cleared alone)"##,
         has_pixel_or_channel,
         |s, p| {

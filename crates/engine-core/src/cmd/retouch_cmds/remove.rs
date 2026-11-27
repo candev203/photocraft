@@ -2,11 +2,12 @@
 //!
 //! The stroke's footprint is the hole. A stroke that closes around an object also removes what it
 //! encloses (`closeLoops`), and the hole grows by [`GROW`] pixels so the object's soft edge and
-//! halo go with it. The hole is completed from a window around the stroke by patch-based
-//! completion with texture features (`photocraft_algo::remove`, `photocraft_algo::nonlocal`). The
-//! selection, when there is one, limits what changes. Large holes take seconds, so the command
-//! runs as a background job (#210): with progress, cancellable, and the document unchanged until
-//! it applies, in one undo step.
+//! halo go with it. What the stroke missed of the object it painted on (a fingertip, an edge)
+//! joins the hole too, so the fill doesn't continue it into a ghost. The hole is completed from a
+//! window around the stroke by patch-based completion with texture features
+//! (`photocraft_algo::remove`, `photocraft_algo::nonlocal`). The selection, when there is one,
+//! limits what changes. Large holes take seconds, so the command runs as a background job (#210):
+//! with progress, cancellable, and the document unchanged until it applies, in one undo step.
 //!
 //! Several strokes can go in one removal (`strokes`): Photoshop's *Remove after each stroke*
 //! off, where the strokes collect and are applied together, so the fill sees every hole at once
@@ -20,7 +21,10 @@ use super::{
     Document, EngineError, LayerId, PixelFormat, Rect, Region, Result, SampleLayers, Session, Stroke, Surface, Value, alpha_index, bad, clamp_samples,
     composite_region, damage_json, flag, json, parse_brush, reject_huge_stroke, targets_pixels,
 };
+use crate::matting_cmds::Backend;
 use photocraft_doc::Layer;
+
+mod model;
 
 const CMD: &str = "paint.remove";
 
@@ -60,6 +64,20 @@ struct Plan {
     all_layers: bool,
     /// The fill goes to a new layer above the target instead of into it.
     new_layer: bool,
+    /// `"backend"`: which fill to use (the AI model or patch-based completion).
+    backend: Backend,
+    /// The AI fill's window (its own context around the strokes), when the AI fill is tried.
+    model_window: Option<Rect>,
+}
+
+/// What a removal filled, and with which fill.
+struct Filled {
+    region: Region,
+    hole: Vec<bool>,
+    /// `"model"` or `"classical"`.
+    engine: &'static str,
+    /// Why `"auto"` fell back to the classical fill, when it did.
+    model_error: Option<String>,
 }
 
 /// The stroke's bounding box (points ± the brush radius), before any coverage is rendered.
@@ -129,18 +147,20 @@ fn plan(s: &Session, p: &Value) -> Result<Plan> {
     if area.is_empty() {
         return Err(bad(CMD, "the stroke is outside the canvas"));
     }
+    let backend = crate::matting_cmds::backend_param(CMD, p)?;
+    // Masks and channels keep the classical fill: the model reads colour, not a single plane.
+    let model_window = (targets_pixels(p) && model::wants(backend)).then(|| area.inflate(model::margin(area.width().max(area.height()))).intersect(&canvas));
     let window = area.inflate(sampling_margin(area).min(MAX_MARGIN)).intersect(&canvas);
     let close_loops = flag(p, "closeLoops", true);
     let all_layers = flag(p, "sampleAllLayers", false) && targets_pixels(p);
     // A mask or channel has no "above": the fill goes where the stroke went.
     let new_layer = flag(p, "newLayer", false) && targets_pixels(p);
-    Ok(Plan { id, strokes, window, close_loops, all_layers, new_layer })
+    Ok(Plan { id, strokes, window, close_loops, all_layers, new_layer, backend, model_window })
 }
 
-/// The hole over the plan's window: the strokes' footprints, their enclosed areas and a margin,
-/// limited to the selection. Empty when nothing would change.
-fn hole(plan: &Plan, sel: Option<&Surface>) -> Result<Vec<bool>> {
-    let win = plan.window;
+/// The hole over `win`: the strokes' footprints, their enclosed areas and a margin, limited to
+/// the selection. Empty when nothing would change.
+fn hole(plan: &Plan, win: Rect, sel: Option<&Surface>) -> Result<Vec<bool>> {
     let (w, h) = (win.width() as usize, win.height() as usize);
     let mut m = vec![false; w * h];
     for stroke in &plan.strokes {
@@ -168,35 +188,94 @@ fn hole(plan: &Plan, sel: Option<&Surface>) -> Result<Vec<bool>> {
     Ok(m)
 }
 
-/// The filled window and the hole it fills, computed on `doc` (a snapshot). `None` when the
-/// layer's own window is fully transparent: nothing to remove and nothing to fill from.
-fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::JobCtx, label: &str) -> Result<Option<(Region, Vec<bool>)>> {
-    let hole = hole(plan, doc.selection.as_ref())?;
+/// [`hole`] over `win`, refused when it covers nothing or everything.
+fn checked_hole(plan: &Plan, win: Rect, sel: Option<&Surface>) -> Result<Vec<bool>> {
+    let hole = hole(plan, win, sel)?;
     if !hole.iter().any(|m| *m) {
         return Err(bad(CMD, "the stroke doesn't cover anything that can change (check the selection)"));
     }
     if hole.iter().all(|m| *m) {
         return Err(bad(CMD, "nothing is left around the stroke to fill it from"));
     }
-    ctx.check()?;
-    let win = plan.window;
-    let (img, fmt) = {
-        let (surf, _) = crate::channel_cmds::target_surface(doc, plan.id, p)?;
-        let fmt = surf.format();
-        let img = if plan.all_layers { composite_region(doc, None, SampleLayers::All, win, fmt) } else { Region::read(surf, win) };
-        (img, fmt)
-    };
-    // A no-op without the fill or a history step, as the other retouch tools on an empty layer.
+    Ok(hole)
+}
+
+/// The pixels the fill reads over `win` (the target, or the composite with Sample All Layers) and
+/// their format. `None` when the layer's own window is fully transparent: nothing to remove and
+/// nothing to fill from (a no-op without a history step, as the other retouch tools).
+fn read_window(doc: &mut Document, plan: &Plan, p: &Value, win: Rect) -> Result<Option<(Region, PixelFormat)>> {
+    let (surf, _) = crate::channel_cmds::target_surface(doc, plan.id, p)?;
+    let fmt = surf.format();
+    let img = if plan.all_layers { composite_region(doc, None, SampleLayers::All, win, fmt) } else { Region::read(surf, win) };
     if !plan.all_layers && alpha_index(&fmt).is_some_and(|a| img.data.chunks_exact(img.ch).all(|px| px.get(a).is_none_or(|v| *v <= 0.0))) {
         return Ok(None);
     }
+    Ok(Some((img, fmt)))
+}
+
+/// `hole` grown over what the strokes missed of the object they painted on
+/// ([`photocraft_algo::remove::extend_to_object`]), so the fill doesn't continue a leftover
+/// fingertip or edge into a ghost of the object. What it adds grows by [`GROW`] as the stroke
+/// did, encloses with `closeLoops`, and stays within the selection; a growth that would leave
+/// nothing to fill from is dropped.
+fn object_hole(plan: &Plan, win: Rect, img: &Region, fmt: &PixelFormat, hole: Vec<bool>, sel: Option<&Surface>) -> Vec<bool> {
+    let (w, h) = (win.width() as usize, win.height() as usize);
+    let colours = fmt.mode.color_channels().min(img.ch);
+    let alpha = alpha_index(fmt).filter(|a| *a < img.ch);
+    let grown = photocraft_algo::remove::extend_to_object(w, h, img.ch, colours, alpha, &img.data, &hole);
+    let added: Vec<bool> = grown.iter().zip(&hole).map(|(g, m)| *g && !*m).collect();
+    if !added.iter().any(|a| *a) {
+        return hole;
+    }
+    let added = photocraft_algo::remove::dilate(w, h, &added, GROW);
+    let mut out: Vec<bool> = hole.iter().zip(&added).map(|(m, a)| *m || *a).collect();
+    if plan.close_loops {
+        out = photocraft_algo::remove::close_loops(w, h, &out);
+    }
+    if let Some(sel) = sel {
+        for ((v, c), m) in out.iter_mut().zip(coverage(sel, win)).zip(&hole) {
+            *v = *m || (*v && c > 0.0);
+        }
+    }
+    if out.iter().all(|m| *m) { hole } else { out }
+}
+
+/// The filled window and the hole it fills, computed on `doc` (a snapshot). `None` when the
+/// layer's own window is fully transparent: nothing to remove and nothing to fill from.
+fn run_remove(doc: &mut Document, plan: &Plan, p: &Value, ctx: &crate::jobs::JobCtx, label: &str) -> Result<Option<Filled>> {
+    let mut model_error = None;
+    if let Some(win) = plan.model_window {
+        let hole = checked_hole(plan, win, doc.selection.as_ref())?;
+        let (w, h) = (win.width() as usize, win.height() as usize);
+        // Auto leaves thin strokes (wires, dust) to patch-based completion: faster, and as good.
+        let thin = plan.backend == Backend::Auto && photocraft_algo::remove::hole_radius(w, h, &hole) <= model::THIN;
+        if !thin {
+            ctx.check()?;
+            let Some((img, fmt)) = read_window(doc, plan, p, win)? else { return Ok(None) };
+            let hole = object_hole(plan, win, &img, &fmt, hole, doc.selection.as_ref());
+            match model::fill(w, h, &fmt, img.ch, &img.data, &hole, ctx) {
+                Ok(mut data) => {
+                    clamp_samples(&fmt, &mut data);
+                    return Ok(Some(Filled { region: Region { rect: win, ch: img.ch, data }, hole, engine: "model", model_error }));
+                }
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                Err(e) if plan.backend == Backend::Model => return Err(e),
+                Err(e) => model_error = Some(e.to_string()),
+            }
+        }
+    }
+    let win = plan.window;
+    let hole = checked_hole(plan, win, doc.selection.as_ref())?;
+    ctx.check()?;
+    let Some((img, fmt)) = read_window(doc, plan, p, win)? else { return Ok(None) };
+    let hole = object_hole(plan, win, &img, &fmt, hole, doc.selection.as_ref());
     let (w, h) = (win.width() as usize, win.height() as usize);
     let mut data = ctx
         .stage(0.0, 1.0, label, |ctl| photocraft_algo::remove::remove_with(w, h, img.ch, &img.data, &hole, SEED, ctl))
         .map_err(|_| EngineError::Cancelled)?;
     // The fill's seam blending can step slightly past the storable range.
     clamp_samples(&fmt, &mut data);
-    Ok(Some((Region { rect: win, ch: img.ch, data }, hole)))
+    Ok(Some(Filled { region: Region { rect: win, ch: img.ch, data }, hole, engine: "classical", model_error }))
 }
 
 /// The fill on a new layer above `id`: the hole's pixels (opaque where the source had no alpha),
@@ -256,19 +335,25 @@ pub(super) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
             }
         },
         move |s, filled| {
-            let Some((out, hole)) = filled else { return Ok(json!({"changed": false})) };
-            if new_layer {
+            let Some(Filled { region: out, hole, engine, model_error }) = filled else { return Ok(json!({"changed": false})) };
+            let mut res = if new_layer {
                 let (damage, nid) = s.edit(HISTORY, |doc, active| {
                     let r = fill_to_new_layer(doc, id, &out, &hole)?;
                     *active = Some(r.1);
                     Ok(r)
                 })?;
                 s.hint_damage(damage);
-                return Ok(json!({ "damage": damage_json(damage), "layer": nid.0 }));
+                json!({ "damage": damage_json(damage), "layer": nid.0 })
+            } else {
+                let damage = s.edit(HISTORY, |doc, _| replace(doc, Target { id, all_layers: false }, &p, &out, &hole))?;
+                s.hint_damage(damage);
+                json!({ "damage": damage_json(damage) })
+            };
+            res["engine"] = json!(engine);
+            if let Some(e) = model_error {
+                res["modelError"] = json!(e);
             }
-            let damage = s.edit(HISTORY, |doc, _| replace(doc, Target { id, all_layers: false }, &p, &out, &hole))?;
-            s.hint_damage(damage);
-            Ok(json!({ "damage": damage_json(damage) }))
+            Ok(res)
         },
     )
 }

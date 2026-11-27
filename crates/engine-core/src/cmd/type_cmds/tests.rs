@@ -434,6 +434,31 @@ fn auto_name_skips_leading_blank_lines() {
     assert_eq!(layer_name_of(&s, id), "Goodbye");
 }
 
+/// A duplicated type layer ("Title copy", "Title copy 2") is named after its text once edited,
+/// as in Photoshop; a copy renamed to something else keeps its name.
+#[test]
+fn a_duplicate_follows_its_text() {
+    let mut s = session();
+    let id = s.execute("type.create", json!({"x": 0, "y": 40, "text": "SIZE CHART"})).unwrap()["layer"].as_u64().unwrap();
+    let mut copies = vec![];
+    for _ in 0..2 {
+        s.execute("layer.duplicate", json!({"layer": id})).unwrap();
+        copies.push(s.active().unwrap().active_layer.unwrap().0);
+    }
+    assert_eq!((layer_name_of(&s, copies[0]), layer_name_of(&s, copies[1])), ("SIZE CHART copy".into(), "SIZE CHART copy 2".into()));
+    s.execute("type.edit", json!({"layer": copies[0], "text": "UNISEX T-SHIRT SIZE"})).unwrap();
+    assert_eq!(layer_name_of(&s, copies[0]), "UNISEX T-SHIRT SIZE");
+    s.execute("type.edit", json!({"layer": copies[1], "text": "DUE TO MANUAL MEASUREMENT\nTHERE WILL BE AN ERROR"})).unwrap();
+    assert_eq!(layer_name_of(&s, copies[1]), "DUE TO MANUAL MEASUREMENT");
+    assert_eq!(layer_name_of(&s, id), "SIZE CHART", "the original is untouched");
+    // Only an exact "copy" or "copy N" suffix counts.
+    for name in ["SIZE CHART copy x", "SIZE CHART copyright", "SIZE CHART copy ", "SIZE CHARTS"] {
+        s.execute("layer.renameLayer", json!({"layer": id, "name": name})).unwrap();
+        s.execute("type.edit", json!({"layer": id, "text": "SIZE CHART"})).unwrap();
+        assert_eq!(layer_name_of(&s, id), name);
+    }
+}
+
 #[test]
 fn custom_name_survives_text_edits() {
     let mut s = session();

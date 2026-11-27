@@ -1,6 +1,7 @@
-//! The Magic Wand's Anti-alias against the reference measurement (#11776): the region itself
-//! stays fully selected, and a one-pixel soft fringe lies only outside it, next to colours just
-//! past the tolerance. Document 800 x 600: a solid red rectangle 100,100–300,250 on a transparent
+//! The Magic Wand's Anti-alias against the reference application: the region itself stays
+//! fully selected, and a one-pixel soft fringe lies only outside it, fading with how far its
+//! colour is past the tolerance (#11776; the fade measured on a mask the reference application
+//! saved, see `FRINGE_STEPS`). Document 800 x 600: a solid red rectangle 100,100–300,250 on a transparent
 //! layer, and a grey ramp of ten 40 px blocks (grey 100, 105, …, 145) from x 100 at y 350–450,
 //! on its own transparent layer or composited on white (Sample All Layers).
 
@@ -77,7 +78,7 @@ fn the_grey_ramp_gets_one_nearly_selected_column_past_the_tolerance() {
     assert_eq!(bounds, Rect::new(100, 350, 381, 450));
     for y in [350, 400, 449] {
         assert_eq!(coverage(&r, 379, y), 255, "the region's last column stays fully selected");
-        assert_eq!(coverage(&r, 380, y), 251, "one fringe column of the next block, as measured");
+        assert_eq!(coverage(&r, 380, y), 249, "one fringe column of the next block, 3 levels past");
         assert_eq!(coverage(&r, 381, y), 0, "only one column");
     }
     // Transparent pixels above and below the ramp have no colour: no fringe there.
@@ -87,7 +88,7 @@ fn the_grey_ramp_gets_one_nearly_selected_column_past_the_tolerance() {
     let r = wand_region(&img, AREA, (110, 400), 10.0, true, true).unwrap();
     let (bounds, full, part) = stats(&r);
     assert_eq!((bounds, full, part), (Rect::new(100, 350, 221, 450), 120 * 100, 100));
-    assert_eq!(coverage(&r, 220, 400), 249, "5 levels past tolerance 10, as measured");
+    assert_eq!(coverage(&r, 220, 400), 245, "5 levels past tolerance 10");
 }
 
 #[test]
@@ -116,13 +117,36 @@ fn the_8_bit_and_f32_wands_draw_the_same_fringe() {
 #[test]
 fn on_the_composite_the_white_around_the_ramp_gets_the_measured_fringe() {
     // Sample All Layers: the ramp on white. White is 155 levels from grey 100, 123 past
-    // tolerance 32; the reference application's fringe there reads 110 (Photoshop 2025, the
-    // same points; the issue reports 131–177 around the ramp).
+    // tolerance 32, which the measured fade puts at 55 (#11776's colour samplers read 110 here;
+    // see `FRINGE_STEPS`).
     let img = ramp(true);
     let r = wand_region(&img, AREA, (110, 400), 32.0, true, true).unwrap();
     for (x, y) in [(200, 349), (200, 450), (99, 400), (99, 349)] {
-        assert_eq!(coverage(&r, x, y), 110, "{x},{y}");
+        assert_eq!(coverage(&r, x, y), 55, "{x},{y}");
     }
-    assert_eq!(coverage(&r, 380, 400), 251, "the near-miss block still gets the stronger fringe");
+    assert_eq!(coverage(&r, 380, 400), 249, "the near-miss block still gets the stronger fringe");
     assert_eq!(coverage(&r, 200, 400), 255, "inside stays fully selected");
+}
+
+#[test]
+fn the_fringe_fades_as_on_the_reference_applications_own_mask() {
+    // White background, Tolerance 32, a click on white: one column of pixels next to it whose
+    // blue is `over` levels past the tolerance, like the edge of gold lettering on white. The
+    // values are read from a layer mask the reference application saved (see `FRINGE_STEPS`).
+    let want: [(u8, u8); 14] =
+        [(1, 252), (2, 252), (3, 249), (4, 249), (5, 245), (57, 161), (58, 161), (123, 55), (127, 48), (128, 48), (129, 48), (130, 45), (157, 3), (158, 0)];
+    let mut img = vec![[255u8; 4]; W * H];
+    for (row, (over, _)) in want.iter().enumerate() {
+        img[(10 + 2 * row) * W + 400] = [255, 255, 255 - 32 - over, 255];
+        // Close the column on the right so the fringe pixel is the only neighbour measured.
+        img[(10 + 2 * row) * W + 401] = [0, 0, 0, 255];
+    }
+    let f: Vec<[f32; 4]> = img.iter().map(|p| p.map(|v| f32::from(v) / 255.0)).collect();
+    let r = wand_region(&img, AREA, (10, 10), 32.0, true, true).unwrap();
+    let m = magic_wand(&f, AREA, (10, 10), 32.0, true, true);
+    for (row, (over, cov)) in want.iter().enumerate() {
+        let (x, y) = (400, 10 + 2 * row as i32);
+        assert_eq!(coverage(&r, x, y), *cov, "8-bit, {over} levels past");
+        assert_eq!((m[y as usize * W + x as usize] * 255.0).round() as u8, *cov, "float, {over} levels past");
+    }
 }

@@ -1,6 +1,7 @@
 use super::filters::smart;
 use super::source::{
-    SourceImage, cache_get, cache_key, cache_put, convert_svg_source, source_bytes, source_surface_from_buffer, svg_source_image_in, vector_scale,
+    SourceImage, cache_get, cache_key, cache_put, convert_svg_source, embedded_source_bytes, source_bytes, source_surface_from_buffer,
+    svg_source_image_in, vector_scale,
 };
 use super::{
     Affine, Arc, BlendMode, Document, EngineError, Homography, JobCtx, Layer, LayerContent, LayerId, PixelFormat, Rect, Result, SmartFilter, SmartObject,
@@ -233,6 +234,23 @@ fn place_with_svg(
     })
 }
 
+/// A [`source_box`] answered from memory: the `Arc`s holding the source's bytes when it was read
+/// (the embedded file, or the PSD blocks a linked UUID resolves in), matched by pointer while
+/// they live, so an edited source (new bytes) is read again.
+pub(super) struct BoxEntry {
+    pub(super) held: Vec<std::sync::Weak<Vec<u8>>>,
+    path: String,
+    fmt: PixelFormat,
+    stack: Option<String>,
+    bounds: [f64; 4],
+}
+
+/// Source boxes by source identity (#8925). Snapping, Properties › Transform and transforms ask
+/// for every smart object's frame, often per pointer event; reading the box parses the PSD blocks
+/// (copying the embedded files out) and hashes the whole source each time.
+pub(super) static BOX_CACHE: Mutex<Vec<BoxEntry>> = Mutex::new(Vec::new());
+const BOX_ENTRIES: usize = 512;
+
 #[cfg(test)]
 thread_local! { pub(crate) static DISPLAY_NATIVE_HASH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
@@ -322,6 +340,53 @@ pub(super) fn display_source(sm: &SmartObject, bytes: &Arc<Vec<u8>>) -> Arc<Vec<
 /// built, and a drawing whose layer caches exceed the budget still gets a warp frame. Stack Mode
 /// keeps the strict layered import it renders with.
 pub(crate) fn source_box(doc: &Document, sm: &SmartObject) -> Option<[f64; 4]> {
+    let (held, path): (Vec<&Arc<Vec<u8>>>, &str) = match &sm.source {
+        SmartSource::Embedded { bytes, .. } => (vec![bytes], ""),
+        SmartSource::Linked { path } => {
+            (doc.metadata.psd_global_blocks.iter().filter(|(_, k, _)| matches!(k, b"lnk2" | b"lnk3" | b"lnkD")).map(|(_, _, d)| d).collect(), path)
+        }
+    };
+    let fmt = doc.pixel_format();
+    let stack = sm.stack_mode.map(|m| m.id().to_string());
+    let same = |e: &BoxEntry| {
+        e.path == path
+            && e.fmt == fmt
+            && e.stack == stack
+            && e.held.len() == held.len()
+            && e.held.iter().zip(&held).all(|(w, a)| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, a)))
+    };
+    let cache = BOX_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = cache.iter().find(|e| same(e)) {
+        return Some(e.bounds);
+    }
+    drop(cache);
+    // Only a source held in memory: a linked file on disk can change under the same path.
+    let in_memory = embedded_source_bytes(&doc.metadata, &sm.source).is_some();
+    let bounds = read_source_box(doc, sm)?;
+    if in_memory && !held.is_empty() {
+        let mut cache = BOX_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|e| e.held.iter().all(|w| w.strong_count() > 0));
+        if cache.len() >= BOX_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(BoxEntry { held: held.iter().map(|a| Arc::downgrade(a)).collect(), path: path.to_string(), fmt, stack, bounds });
+    }
+    Some(bounds)
+}
+
+/// Reads the frame of every Smart Object of `doc` into the cache [`source_box`] keeps, so the
+/// first Move or Smart Guides press after opening doesn't decode every source at once (an LED
+/// sign mockup's 168 Smart Objects took 1.1 s, on the UI thread). For a worker thread.
+pub fn warm_source_boxes(doc: &Document) {
+    for (_, _, l) in doc.walk() {
+        if let LayerContent::Smart(sm) = &l.content {
+            let _ = source_box(doc, sm);
+        }
+    }
+}
+
+/// [`source_box`], reading the source.
+fn read_source_box(doc: &Document, sm: &SmartObject) -> Option<[f64; 4]> {
     let (name, bytes) = source_bytes(&doc.metadata, &sm.source)?;
     let bytes = display_source(sm, &bytes);
     let fmt = doc.pixel_format();

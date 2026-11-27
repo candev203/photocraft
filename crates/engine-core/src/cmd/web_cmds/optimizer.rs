@@ -14,7 +14,7 @@ pub fn web_document(doc: &Document, p: &Value, st: &WebSettings) -> Result<(Docu
     }
     if st.convert_to_srgb && doc.icc_profile.is_some() {
         // Documents without a profile are treated as sRGB already.
-        tmp.execute("edit.convertToProfile", json!({"profile": "srgb", "intent": "perceptual"}))?;
+        tmp.execute("edit.convertToProfile", json!({"profile": "srgb", "intent": "relative", "bpc": true}))?;
     }
     let (w0, h0) = (f64::from(doc.size.width), f64::from(doc.size.height));
     let pct = p.get("percent").and_then(Value::as_f64).filter(|v| *v > 0.0);

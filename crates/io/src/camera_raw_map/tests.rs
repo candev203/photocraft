@@ -332,6 +332,7 @@ fn light_curve_and_hsl_are_editable_without_rewriting_unchanged_settings() {
 #[test]
 fn new_filters_write_every_verified_control_and_accept_explicit_defaults() {
     let mut params = default_params().unwrap();
+    params["seed"] = json!(0);
     for (param, key) in SCALARS {
         let number = match *key {
             "Ex12" => 0.75,
@@ -419,4 +420,37 @@ fn unsupported_or_malformed_exports_report_errors() {
     }
     let wrong = Descriptor::new("filterFX").with("filterID", Value::Integer(1));
     assert!(export_item(&json!({TEMPLATE_KEY: to_hex(&wrong.to_bytes())})).is_err());
+}
+
+/// Camera Raw 18.7 numbers the filter 2861 (an LED sign mockup's filters): still editable, and a
+/// re-save keeps that id.
+#[test]
+fn camera_raw_18_7_filters_are_editable_and_keep_their_filter_id() {
+    let mut item = source_item();
+    let mut d = Descriptor::new(CLASS)
+        .with("CrVe", Value::Text(UnicodeString::new_nul("18.7")))
+        .with("PrVN", Value::Integer(6))
+        .with("PrVe", Value::Integer(251920384))
+        .with("WBal", Value::Enumerated { type_id: craft_psd::descriptor::Id::new("WBal"), value: craft_psd::descriptor::Id::new("Cst ") })
+        .with("Temp", Value::Integer(12))
+        .with("Tint", Value::Integer(13))
+        .with("Ex12", Value::Double(-3.75));
+    for (key, value) in [("Hi12", 100), ("Sh12", 38), ("Wh12", 55), ("Bk12", -25), ("crfs", 100)] {
+        d = d.with(key, Value::Integer(value));
+    }
+    for (key, curve) in [("Crv ", [14, 0, 255, 255]), ("CrvR", [0, 0, 255, 255]), ("CrvG", [0, 0, 255, 255]), ("CrvB", [0, 0, 255, 255])] {
+        d = d.with(key, Value::List(curve.into_iter().map(Value::Integer).collect()));
+    }
+    set(&mut item, "Fltr", Value::Descriptor(d));
+    set(&mut item, "filterID", Value::Integer(2861));
+    let f = filter_from_item(&item);
+    assert_eq!(f.command, COMMAND);
+    assert_eq!(f.params["exposure"], -3.75);
+    assert_eq!(f.params["pointCurve"], json!([[14.0, 0.0], [255.0, 255.0]]));
+    assert_eq!(item_for_filter(&f).unwrap(), item);
+    let mut edited = f.clone();
+    edited.params["highlights"] = json!(40);
+    let out = item_for_filter(&edited).unwrap();
+    assert_eq!(out.get("filterID"), Some(&Value::Integer(2861)));
+    assert_eq!(get_desc(&out, "Fltr").and_then(|d| d.get("Hi12")), Some(&Value::Integer(40)));
 }

@@ -1159,7 +1159,7 @@ mod native {
         #[test]
         fn missing_editor_errors_name_the_dialog_option() {
             let dialog = include_str!("../../../crates/ui-egui/src/smart_svg_ui.rs");
-            assert!(dialog.contains(&format!("(Editor::Program, \"program\", \"{OTHER_APPLICATION}\")")), "the dialog label changed");
+            assert!(dialog.contains(&format!("(Editor::Program, \"{OTHER_APPLICATION}\")")), "the dialog label changed");
             let source = include_str!("external_svg.rs");
             assert!(!source.contains(concat!("Other ", "editor")), "errors must name the dialog's option");
             #[cfg(target_os = "linux")]
@@ -1385,7 +1385,8 @@ mod native {
             assert!(owned.read(&stamp).is_err());
             assert!(owned.overwrite(b"<svg/>").is_err());
             std::fs::remove_file(&owned.file).unwrap();
-            rustix::fs::mkfifoat(rustix::fs::CWD, &owned.file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
+            // rustix has no mkfifoat on Apple platforms; the mkfifo tool is on every Unix.
+            assert!(std::process::Command::new("mkfifo").arg("-m").arg("600").arg(&owned.file).status().unwrap().success(), "mkfifo failed");
             assert!(owned.stamp().is_err());
             let began = Instant::now();
             assert!(owned.read(&stamp).is_err());

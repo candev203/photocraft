@@ -28,12 +28,17 @@ pub(crate) fn arrange_at_end(doc: &Document, id: LayerId, dir: i32) -> bool {
     if dir > 0 { idx.saturating_add(1) >= len } else { idx <= floor }
 }
 
+/// Layer › Arrange: the `layer` param, else every selected layer, moves `delta` slots (`i32::MAX`
+/// / `i32::MIN`: to the front / back) among its siblings, in one history step. Like Photoshop, a
+/// layer stops at a selected neighbour, so several selected layers keep their order and Bring to
+/// Front / Send to Back stack them together.
 pub(super) fn arrange(s: &mut Session, p: &Value, delta: i32) -> Result<Value> {
-    let id = layer_param(s, p)?;
+    let ids = crate::layer_multi_cmds::targets(s, p)?;
     let edited = s.edit("Arrange", |doc, _| {
         // The Background stays at the bottom: it doesn't move and nothing goes below it.
         let bg = crate::background_cmds::background_id(doc);
-        if bg == Some(id) {
+        let mut ids: Vec<LayerId> = crate::layer_multi_cmds::top_level(doc, &ids).into_iter().filter(|id| Some(*id) != bg).collect();
+        if ids.is_empty() {
             return Err(EngineError::Other("the Background layer can't be moved".into()));
         }
         let steps = match delta {
@@ -42,29 +47,94 @@ pub(super) fn arrange(s: &mut Session, p: &Value, delta: i32) -> Result<Value> {
             d => d,
         };
         let dir = steps.signum();
-        let before = crate::clip_group::Before::read(doc, &[id]);
+        // The layer nearest the destination moves first, so the others stop against it.
+        if dir > 0 {
+            ids.reverse();
+        }
+        let before = crate::clip_group::Before::read(doc, &ids);
         let mut moved = false;
-        for _ in 0..steps.abs() {
-            if !doc.shift(id, dir) {
-                break;
+        for &id in &ids {
+            for _ in 0..steps.abs() {
+                if crate::clip_group::neighbour(doc, id, dir as isize).is_some_and(|n| ids.contains(&n.id)) || !doc.shift(id, dir) {
+                    break;
+                }
+                if crate::background_cmds::keep_background_at_bottom(bg, doc).is_err() {
+                    doc.shift(id, -dir);
+                    break;
+                }
+                moved = true;
             }
-            if crate::background_cmds::keep_background_at_bottom(bg, doc).is_err() {
-                doc.shift(id, -dir);
-                break;
-            }
-            moved = true;
+        }
+        let end = matches!(delta, i32::MAX | i32::MIN);
+        if !moved && end {
+            moved = leave_groups(doc, &ids, dir, bg);
         }
         if !moved {
-            let end = matches!(delta, i32::MAX | i32::MIN);
             return Err(EngineError::Other(if end { ALREADY_THERE } else { "layer can't move further" }.into()));
         }
-        crate::clip_group::settle(doc, &[id], &before, false);
+        crate::clip_group::settle(doc, &ids, &before, false);
         Ok(())
     });
     match edited {
         Err(EngineError::Other(m)) if m == ALREADY_THERE => Ok(json!({"moved": false})),
         r => r.map(|_| Value::Null),
     }
+}
+
+/// [`arrange_at_end`] for Bring to Front / Send to Back, which can still take a layer at the end of
+/// a group out of it ([`leavable_group`]).
+pub(crate) fn arrange_to_end_at_end(doc: &Document, id: LayerId, dir: i32) -> bool {
+    arrange_at_end(doc, id, dir) && leavable_group(doc, id, dir).is_none()
+}
+
+/// The group a Bring to Front (`dir` > 0) or Send to Back can take layer `id` out of: its parent,
+/// when that is a plain group (not an artboard or a Frame) and `id` is already at that end of it.
+/// Photoshop moves the layer to the front or back of its group first, and out of the group on the
+/// next press.
+fn leavable_group(doc: &Document, id: LayerId, dir: i32) -> Option<LayerId> {
+    let path = doc.path_of(id)?;
+    let (_, parent) = path.split_last()?;
+    let group = doc.layer_at(parent)?;
+    let plain = matches!(&group.content, LayerContent::Group(g) if g.artboard.is_none()) && group.frame.is_none();
+    // Inside a Frame (at any depth) the layer belongs to the frame's image slot.
+    let in_frame = (1..parent.len()).any(|n| parent.get(..n).and_then(|p| doc.layer_at(p)).is_some_and(|l| l.frame.is_some()));
+    (plain && !in_frame && arrange_at_end(doc, id, dir)).then_some(group.id)
+}
+
+/// Bring to Front / Send to Back of layers already at that end of their group: each leaves its
+/// group for the front (`dir` > 0) or back of the level the group is in, the Background staying
+/// at the bottom. Several selected layers keep their order. False when none could leave.
+fn leave_groups(doc: &mut Document, ids: &[LayerId], dir: i32, bg: Option<LayerId>) -> bool {
+    let mut leaving: Vec<(photocraft_doc::LayerPath, LayerId, LayerId)> =
+        ids.iter().filter_map(|&id| Some((doc.path_of(id)?, id, leavable_group(doc, id, dir)?))).collect();
+    // Bottom to top for the front, so each one lands above the last; top to bottom for the back.
+    leaving.sort_by(|a, b| a.0.cmp(&b.0));
+    if dir < 0 {
+        leaving.reverse();
+    }
+    let mut moved = false;
+    for (_, id, group) in leaving {
+        let Some(gpath) = doc.path_of(group) else { continue };
+        let Some((_, level)) = gpath.split_last() else { continue };
+        let siblings: Vec<LayerId> = if level.is_empty() {
+            doc.layers.iter().map(|l| l.id).collect()
+        } else {
+            match doc.layer_at(level).and_then(Layer::children) {
+                Some(c) => c.iter().map(|l| l.id).collect(),
+                None => continue,
+            }
+        };
+        let Some(layer) = doc.remove(id) else { continue };
+        if dir > 0 {
+            doc.insert_above(siblings.last().copied(), layer);
+        } else if let Some(b) = bg.filter(|_| level.is_empty()) {
+            doc.insert_above(Some(b), layer);
+        } else {
+            doc.insert_below(siblings.first().copied(), layer);
+        }
+        moved = true;
+    }
+    moved
 }
 
 /// Add (`Some`) or remove (`None`) a layer mask. Adding acts on every selected layer that can take
@@ -102,10 +172,17 @@ fn set_mask_with(s: &mut Session, p: &Value, label: &str, mask: Option<LayerMask
 /// already has a mask keeps it unless `replace` (Photoshop asks first). One history step.
 pub(super) fn move_mask(s: &mut Session, p: &Value) -> Result<Value> {
     let bad = |m: &str| EngineError::BadParams { cmd: "layer.layerMask.moveTo".into(), msg: m.into() };
-    let from = layer_param(s, p)?;
+    // `from` names the mask's layer as `layer.vectorMask.moveTo` takes it (the Layers panel's drop).
+    let from = match (p.get("layer"), p.get("from")) {
+        (None | Some(Value::Null), Some(v)) => crate::commands::explicit_layer(s, &json!({ "layer": v }))?.ok_or_else(|| bad("`from` must be a layer"))?,
+        _ => layer_param(s, p)?,
+    };
     let to = mask_destination(s, p)?;
-    let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
-    let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
+    let flag = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| bad(&format!("`{key}` must be true or false"))),
+    };
+    let (copy, replace) = (flag("copy")?, flag("replace")?);
     if from == to {
         return Err(bad("the mask is already on that layer"));
     }
@@ -364,5 +441,45 @@ mod tests {
             assert!(mask_of(&s, c).is_none(), "{case}: c has no mask again");
             assert!(s.active().unwrap().doc == doc, "{case}: the document is as before");
         }
+    }
+
+    /// #11264: Bring to Front / Send to Back take a layer to the front or back of its group, and
+    /// out of the group on the next press (Photoshop), the Background staying at the bottom.
+    #[test]
+    fn bring_to_front_and_send_to_back_leave_the_group_on_the_second_press() {
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 16, "height": 16})).unwrap();
+        let id = |v: serde_json::Value| v["layer"].as_u64().unwrap();
+        let x = id(s.execute("layer.new.layer", json!({})).unwrap());
+        let a = id(s.execute("layer.new.layer", json!({})).unwrap());
+        let g = id(s.execute("layer.groupLayers", json!({"layer": a})).unwrap());
+        s.execute("layer.select", json!({"layer": a})).unwrap();
+        let b = id(s.execute("layer.new.layer", json!({})).unwrap());
+        s.execute("layer.select", json!({"layer": g})).unwrap();
+        let y = id(s.execute("layer.new.layer", json!({})).unwrap());
+        let root = |s: &Session| s.active().unwrap().doc.layers.iter().map(|l| l.id.0).collect::<Vec<_>>();
+        let inside = |s: &Session| {
+            let doc = &s.active().unwrap().doc;
+            doc.layer(photocraft_doc::LayerId(g)).unwrap().children().unwrap().iter().map(|l| l.id.0).collect::<Vec<_>>()
+        };
+        let bg = root(&s)[0];
+        assert_eq!((root(&s), inside(&s)), (vec![bg, x, g, y], vec![a, b]), "the starting stack");
+        // First press: the front of the group.
+        s.execute("layer.arrange.bringToFront", json!({"layer": a})).unwrap();
+        assert_eq!((root(&s), inside(&s)), (vec![bg, x, g, y], vec![b, a]));
+        // Second press: out of the group, to the front of the document.
+        s.execute("layer.arrange.bringToFront", json!({"layer": a})).unwrap();
+        assert_eq!((root(&s), inside(&s)), (vec![bg, x, g, y, a], vec![b]));
+        // b is the group's only layer, so at its back already: out, just above the Background.
+        s.execute("layer.arrange.sendToBack", json!({"layer": b})).unwrap();
+        assert_eq!((root(&s), inside(&s)), (vec![bg, b, x, g, y, a], vec![]));
+        // At the back of the document: nothing to do, not an error.
+        assert_eq!(s.execute("layer.arrange.sendToBack", json!({"layer": b})).unwrap(), json!({"moved": false}));
+        // One undo puts b back in the group.
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!((root(&s), inside(&s)), (vec![bg, x, g, y, a], vec![b]));
+        // Bring Forward still stops at the group's front.
+        assert!(s.execute("layer.arrange.bringForward", json!({"layer": b})).is_err());
+        assert_eq!(inside(&s), vec![b]);
     }
 }

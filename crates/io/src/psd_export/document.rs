@@ -73,6 +73,23 @@ fn document_to_psd_sized_with_patterns(
     export_supported_document(doc, opts, depth, ctl, fmt, size_limit, patterns)
 }
 
+/// Whether the kept global block `key` gives way to what the save writes itself: `Txt2` when it
+/// is rebuilt (`txt2`); a kept layer block when the document's own layers are written (`layers`);
+/// the opened file's list of saved paths once it no longer names them.
+fn superseded_block(doc: &Document, key: &[u8; 4], data: &[u8], txt2: bool, no_type: bool, layers: bool) -> bool {
+    match key {
+        // With no type layers left the opened file's `Txt2` describes text that is gone (fonts and
+        // layout caches, often most of the file): Photoshop drops it, and so does the save (#9563).
+        b"Txt2" => txt2 || no_type,
+        // A kept layer block (one the import could not read, #2700) describes layers the
+        // document doesn't have. The document's own layers are written below, and a file holds
+        // one layer list: a second `Lr16`/`Lr32` would contradict it.
+        b"Lr16" | b"Lr32" | b"Layr" => layers,
+        b"pths" => !super::resources::keep_paths_block(doc, data),
+        _ => false,
+    }
+}
+
 fn export_supported_document(
     doc: &Document,
     opts: &PsdExportOptions,
@@ -216,15 +233,7 @@ fn export_supported_document(
         })
     });
     for (sig, key, data) in preserved {
-        // With no type layers left the opened file's `Txt2` describes text that is gone (fonts and
-        // layout caches, often most of the file): Photoshop drops it, and so does the save (#9563).
-        if key == *b"Txt2" && (txt2.is_some() || text_layers.is_empty()) {
-            continue;
-        }
-        // A kept layer block (one the import could not read, #2700) describes layers the
-        // document doesn't have. The document's own layers are written below, and a file holds
-        // one layer list: a second `Lr16`/`Lr32` would contradict it.
-        if !ex.records.is_empty() && matches!(&key, b"Lr16" | b"Lr32" | b"Layr") {
+        if superseded_block(doc, &key, &data, txt2.is_some(), text_layers.is_empty(), !ex.records.is_empty()) {
             continue;
         }
         let block = global_block(sig, key, &data);

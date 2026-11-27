@@ -333,6 +333,40 @@ fn smart_transform_maps_the_warp_control_box_onto_the_quad() {
     assert_eq!(parse_smart(b"SoLd", &sold_with_warp(quad, None)).1.m, [2.8, 0.0, 0.0, 2.4, 100.0, 200.0]);
 }
 
+/// Projective corners (Distort / Perspective) frame the custom warp's control-point box too, as
+/// the affine ones do: measured on a Photoshop mockup whose warped labels sit in perspective,
+/// where framing the source rect re-rendered them off Photoshop's pixels. Export writes the
+/// same corners back.
+#[test]
+fn projective_quad_frames_the_custom_warp_control_box() {
+    use crate::smart_map::{PlacedSpec, sold_bytes};
+    use photocraft_geom::warp::{BezierMesh, Warp};
+    let mut pts = BezierMesh::identity([0.0, 0.0, 50.0, 25.0], 1, 1).points;
+    pts[0] = [-10.0, -5.0];
+    pts[15] = [60.0, 25.0];
+    let quad = [100.0, 200.0, 240.0, 210.0, 230.0, 260.0, 105.0, 270.0];
+    let data = sold_with_warp(quad, Some(&pts));
+    let h = photocraft_algo::transform::Homography(parse_smart_perspective(b"SoLd", &data).expect("projective"));
+    for ((x, y), q) in [(-10.0, -5.0), (60.0, -5.0), (60.0, 25.0), (-10.0, 25.0)].into_iter().zip(quad.as_chunks::<2>().0) {
+        let (px, py) = h.apply(x, y);
+        assert!((px - q[0]).abs() < 1e-6 && (py - q[1]).abs() < 1e-6, "{x},{y} → {px},{py}, not {q:?}");
+    }
+    let warp = Warp::custom(BezierMesh { us: vec![0.0, 1.0], vs: vec![0.0, 1.0], points: pts }, [0.0, 0.0, 50.0, 25.0]);
+    let spec = PlacedSpec {
+        idnt: "i",
+        placed: "p",
+        transform: Affine::IDENTITY,
+        perspective: Some(h.0),
+        size: (50.0, 25.0),
+        dpi: 72.0,
+        warp: Some(&warp),
+        filter_fx: None,
+    };
+    let out = sold_bytes(None, &spec, &mut Vec::new());
+    let back = parse_smart_placed_corners(&out).expect("corners");
+    assert!(back.iter().zip(quad).all(|(a, b)| (a - b).abs() < 1e-6), "{back:?}");
+}
+
 /// A custom mesh with no area (every control point on one spot) can't frame the quad: the
 /// source rect does, with no division by zero.
 #[test]

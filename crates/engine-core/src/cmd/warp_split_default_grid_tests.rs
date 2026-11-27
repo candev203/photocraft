@@ -1,4 +1,5 @@
 //! Which rule-of-thirds guides a split on the Default warp grid turns into real sections (#12495).
+//! A one-way split turns none: as in Photoshop, the thirds across its line stay virtual guides.
 
 use super::*;
 
@@ -41,22 +42,22 @@ const THIRDS_X: [f64; 4] = [200.0, 200.0 + 400.0 / 3.0, 200.0 + 800.0 / 3.0, 600
 const THIRDS_Y: [f64; 4] = [150.0, 250.0, 350.0, 450.0];
 
 #[test]
-fn horizontal_split_of_the_default_grid_is_three_columns_by_two_rows() {
+fn horizontal_split_of_the_default_grid_is_one_column_by_two_rows() {
     let mut s = session();
     let m = split_cmd(&mut s, "edit.transform.splitWarpHorizontally", default_grid(), [400.0, 320.0]);
     let (xs, ys) = anchors(&m);
-    assert_near(&xs, &THIRDS_X, "the vertical thirds become anchor columns");
+    assert_near(&xs, &[200.0, 600.0], "the vertical thirds stay guides, not anchor columns");
     assert_near(&ys, &[150.0, 320.0, 450.0], "one row line at the click, the horizontal thirds are gone");
     assert!(m.is_valid());
 }
 
 #[test]
-fn vertical_split_of_the_default_grid_is_two_columns_by_three_rows() {
+fn vertical_split_of_the_default_grid_is_two_columns_by_one_row() {
     let mut s = session();
     let m = split_cmd(&mut s, "edit.transform.splitWarpVertically", default_grid(), [300.0, 200.0]);
     let (xs, ys) = anchors(&m);
     assert_near(&xs, &[200.0, 300.0, 600.0], "one column line at the click, the vertical thirds are gone");
-    assert_near(&ys, &THIRDS_Y, "the horizontal thirds become anchor rows");
+    assert_near(&ys, &[150.0, 450.0], "the horizontal thirds stay guides, not anchor rows");
     assert!(m.is_valid());
 }
 
@@ -66,7 +67,7 @@ fn crosswise_split_of_the_default_grid_keeps_both_thirds() {
     let m = split_cmd(&mut s, "edit.transform.splitWarpCrosswise", default_grid(), [300.0, 320.0]);
     let (xs, ys) = anchors(&m);
     assert_near(&xs, &[THIRDS_X[0], 300.0, THIRDS_X[1], THIRDS_X[2], THIRDS_X[3]], "columns");
-    assert_near(&ys, &[150.0, 250.0, 320.0, 350.0, 450.0], "rows");
+    assert_near(&ys, &[THIRDS_Y[0], THIRDS_Y[1], 320.0, THIRDS_Y[2], THIRDS_Y[3]], "rows");
 }
 
 #[test]
@@ -76,7 +77,7 @@ fn a_split_of_an_already_split_grid_adds_only_its_line() {
     let warp = serde_json::to_value(Warp::custom(rows, BOX)).unwrap();
     let m = split_cmd(&mut s, "edit.transform.splitWarpVertically", warp, [300.0, 200.0]);
     let (xs, ys) = anchors(&m);
-    assert_near(&xs, &[THIRDS_X[0], 300.0, THIRDS_X[1], THIRDS_X[2], THIRDS_X[3]], "one more column");
+    assert_near(&xs, &[200.0, 300.0, 600.0], "one more column");
     assert_near(&ys, &[150.0, 320.0, 450.0], "rows are not rebuilt");
     // A 3 x 3 grid that is not the Default one: a horizontal split keeps every section.
     let grid = serde_json::to_value(Warp::custom(BezierMesh::identity(BOX, 3, 3), BOX)).unwrap();

@@ -403,7 +403,6 @@ pub fn refine_area(content: Rect, canvas: Rect, p: &RefineParams, brush: Option<
 /// Refines a selection mask. `mask(r)` returns coverage over `r` (row-major); `content` bounds
 /// its non-zero pixels; the result is clipped to `canvas`. `sampler` supplies the guide image
 /// (only read when `radius > 0`). Returns `None` when nothing remains selected.
-#[cfg(test)]
 pub fn refine_mask(sampler: &dyn Sampler, mask: &(dyn Fn(Rect) -> Vec<f32> + Sync), content: Rect, canvas: Rect, p: &RefineParams) -> Option<Region> {
     refine_mask_with(sampler, mask, content, canvas, p, None)
 }
@@ -424,7 +423,6 @@ pub fn refine_mask_brushed(
 }
 
 /// Internal helper for dense refinement test oracles.
-#[cfg(test)]
 fn refine_mask_with(
     sampler: &dyn Sampler,
     mask: &(dyn Fn(Rect) -> Vec<f32> + Sync),
@@ -732,7 +730,6 @@ pub fn refine_surface_with_interrupt(
 }
 
 /// A mask reader over a [`Region`] (zero outside its box).
-#[cfg(test)]
 pub fn region_reader(reg: &Region) -> impl Fn(Rect) -> Vec<f32> + Sync + '_ {
     move |r: Rect| {
         let mut v = Vec::with_capacity(r.width() as usize * r.height() as usize);

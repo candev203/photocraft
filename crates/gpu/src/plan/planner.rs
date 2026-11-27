@@ -346,10 +346,11 @@ impl<'a> Planner<'a> {
         Ok(after)
     }
 
-    /// Blending Options › Advanced Blending (knockout, clipped layers blended individually, blend
-    /// interior effects as group, transparency shapes off, masks hiding effects) has no GPU pass:
-    /// documents using it are composited on the CPU (`photocraft_compose::advanced`). Layers at
-    /// Photoshop's defaults pass this check for free.
+    /// Blending Options › Advanced Blending (knockout, clipped layers blended individually,
+    /// transparency shapes off, masks hiding effects) has no GPU pass: documents using it are
+    /// composited on the CPU (`photocraft_compose::advanced`). Blend Interior Effects as Group is
+    /// planned with the effects ([`Self::effects`]). Layers at Photoshop's defaults pass this check
+    /// for free.
     fn check_advanced(&self, layer: &Layer, clipped: &[Layer]) -> Result<(), Unsupported> {
         if photocraft_compose::advanced_active(layer, clipped) {
             return Err(Unsupported(format!("Advanced Blending on `{}` (composited on the CPU)", layer.name)));
@@ -1010,12 +1011,15 @@ impl<'a> Planner<'a> {
         let relative = work.relative;
         let premerge = work.premerge;
         // The layer: its colour at fill opacity inside its shape; interior effects are painted
-        // relative to the shape (coverage within it), then the shape's alpha applies.
+        // relative to the shape (coverage within it), then the shape's alpha applies. Blend
+        // Interior Effects as Group: the layer starts opaque, and fill opacity applies to it and
+        // the interior effects together, before the inner shadows (`effect_paints`).
+        let content_fill = if interior_group(layer) { 1.0 } else { layer.fill_opacity };
         let mut l = if relative {
             let c = self.retain(content);
-            self.fx_init(clip, lay_src, Some(c), INIT_RELATIVE, layer.fill_opacity)
+            self.fx_init(clip, lay_src, Some(c), INIT_RELATIVE, content_fill)
         } else {
-            self.fx_init(clip, lay_src, None, INIT_INSIDE, layer.fill_opacity)
+            self.fx_init(clip, lay_src, None, INIT_INSIDE, content_fill)
         };
         // Blend Interior Effects as Group off: the layer merges in its mode first and the
         // interior effects paint over the result (`effects::premerges_layer`).
@@ -1069,6 +1073,9 @@ impl<'a> Planner<'a> {
                 let paint = self.glow_paint(g, anchor);
                 l = self.paint(l, content, Cov::Map(map(i, 0), 0.0), &paint, g.common.blend, g.common.opacity, F_REL, clip, sb);
             }
+        }
+        if interior_group(work.layer) {
+            l = self.fx_init(clip, l, None, INIT_SCALE, work.layer.fill_opacity.max(0.0));
         }
         for &(i, e) in &rev {
             if let Effect::InnerShadow(s) = e {
@@ -1255,9 +1262,10 @@ impl<'a> Planner<'a> {
         let map = |item: usize, map: usize| MapRef { fx, item, map };
         for &(i, e) in &rev {
             if let Effect::BevelEmboss(b) = e
-                && bevel_paint(b) == photocraft_compose::effects::BevelPaint::Outer
+                && (bevel_paint(b) == photocraft_compose::effects::BevelPaint::Outer || b.style == photocraft_doc::BevelStyle::StrokeEmboss)
             {
-                let k = 0;
+                // Stroke Emboss: the part of its maps beyond the shape (2–3).
+                let k = if b.style == photocraft_doc::BevelStyle::StrokeEmboss { 2 } else { 0 };
                 w = self.paint(
                     w,
                     content,
@@ -1459,6 +1467,12 @@ impl<'a> Planner<'a> {
         p.extra[3] = knockout;
         self.emit(p)
     }
+}
+
+/// Blend Interior Effects as Group with a fill opacity below 100%: fill opacity applies to the
+/// layer and its interior effects together.
+fn interior_group(layer: &Layer) -> bool {
+    layer.advanced.blend_interior && layer.fill_opacity < 1.0
 }
 
 /// Adjustment Fill belongs inside the special blend modes; other modes use it as coverage.

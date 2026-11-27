@@ -111,8 +111,9 @@ pub(crate) fn parse_hex(s: &str) -> Option<[f32; 4]> {
 }
 
 /// Layer › Create / Release Clipping Mask. With a `layer` param, just that layer. Otherwise, as in
-/// Photoshop, the selection (#1248): Create clips every selected layer except the lowest, which
-/// becomes the base; Release releases every selected layer. Releasing a clipped layer also
+/// Photoshop, the selection (#1248): Create clips every selected layer to the layer below it, the
+/// lowest selected one too (`clip_group::create_targets`; one at the bottom of its list stays the
+/// base); Release releases every selected layer. Releasing a clipped layer also
 /// releases the clipped layers above it in its group, as Adobe documents ("removes the selected
 /// layer and any layers above it from the clipping mask"), so none is left clipped to a layer
 /// that is no longer clipped. One history step either way.
@@ -125,7 +126,13 @@ pub(super) fn set_clipped(s: &mut Session, p: &Value, clip: bool) -> Result<Valu
         match (clip, selected) {
             (_, []) => vec![layer_param(s, p)?],
             (_, [one]) => vec![*one],
-            (true, [_base, rest @ ..]) => rest.to_vec(),
+            (true, all) => {
+                let ids = crate::clip_group::create_targets(&s.active().ok_or(EngineError::NoDocument)?.doc, all);
+                if ids.is_empty() {
+                    return Err(EngineError::Other("no selected layer has a layer below it to clip to".into()));
+                }
+                ids
+            }
             (false, all) => all.to_vec(),
         }
     };

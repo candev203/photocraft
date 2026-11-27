@@ -4,7 +4,8 @@
 //! directory**, flushes it to stable storage (`sync_all`), renames it over the destination and,
 //! flushes the directory so the rename itself survives a power loss. Failures before replacement
 //! keep the destination's previous bytes. On Windows a failed publication flush reports that the
-//! new file is in place but its durability could not be confirmed (#7858).
+//! new file is in place but its durability could not be confirmed (#7858); a share or FAT volume
+//! that can't flush a directory at all saves, as on Unix.
 //!
 //! - **Windows:** antivirus scanners and the search indexer briefly hold files open, which makes
 //!   the replacing rename fail with `PermissionDenied`. The rename is retried with exponential
@@ -148,7 +149,9 @@ impl AtomicFs for RealFs {
             const FILE_ADD_FILE: u32 = 0x0002;
             const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
             let directory = std::fs::OpenOptions::new().access_mode(FILE_ADD_FILE).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dir)?;
-            directory.sync_all()
+            // Network shares (SMB) and FAT volumes refuse a directory flush outright; the
+            // directory-structure guarantee is NTFS's. That refusal counts as done, as on Unix.
+            dir_synced(directory.sync_all())
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -410,7 +413,8 @@ fn dir_sync_unsupported(e: &io::Error) -> bool {
     }
     // errno values: EINVAL is 22 everywhere; ENOTSUP and EOPNOTSUPP are 95 on Linux and
     // Android, 45 and 102 on Apple platforms, 45 on the BSDs; ENOTTY is 25. Elsewhere 45 means
-    // something else (illumos: EDEADLK), so only EINVAL and `Unsupported` count there.
+    // something else (illumos: EDEADLK), so only EINVAL and `Unsupported` count there. Windows
+    // error codes: ERROR_INVALID_FUNCTION is 1, ERROR_NOT_SUPPORTED 50.
     const EINVAL: i32 = 22;
     let unsupported: &[i32] = if cfg!(any(target_os = "linux", target_os = "android")) {
         &[EINVAL, 95]
@@ -420,6 +424,8 @@ fn dir_sync_unsupported(e: &io::Error) -> bool {
         &[EINVAL, 45]
     } else if cfg!(unix) {
         &[EINVAL]
+    } else if cfg!(windows) {
+        &[1, 50]
     } else {
         &[]
     };

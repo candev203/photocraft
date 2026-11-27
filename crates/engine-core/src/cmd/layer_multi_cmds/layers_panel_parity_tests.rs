@@ -299,6 +299,37 @@ fn expand_new_effects_follows_a_layer_named_by_its_name() {
     assert!(!s.active().unwrap().fx_collapsed.contains(&active), "the active layer is not the one changed");
 }
 
+/// Smart Filters share the effects disclosure, so Expand New Effects covers them too: a Smart
+/// Object's first filter, run inline or as a background job (as the desktop UI runs it), starts
+/// collapsed with the option off; a later filter keeps the disclosure the user chose.
+#[test]
+fn expand_new_effects_covers_a_smart_objects_first_smart_filter() {
+    for background in [false, true] {
+        let (mut s, _) = new_session();
+        option(&mut s, "expandNewEffects", false);
+        s.execute("edit.fill", json!({"contents": "color", "color": "#336699"})).unwrap();
+        s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+        let smart = s.active().unwrap().active_layer.unwrap();
+        let blur = json!({"radius": 2});
+        if background {
+            let crate::jobs::Started::Job(job) = s.start("filter.blur.gaussianBlur", blur).unwrap() else { panic!("a filter on a Smart Object runs as a job") };
+            s.wait_job(job).unwrap();
+        } else {
+            s.execute("filter.blur.gaussianBlur", blur).unwrap();
+        }
+        let filters = |s: &Session| match &s.active().unwrap().doc.layer(smart).unwrap().content {
+            photocraft_doc::LayerContent::Smart(sm) => sm.smart_filters.len(),
+            _ => 0,
+        };
+        assert_eq!(filters(&s), 1, "background: {background}");
+        assert!(s.active().unwrap().fx_collapsed.contains(&smart), "the first Smart Filter starts collapsed (background: {background})");
+        s.execute("layer.setEffectsExpanded", json!({"layer": smart.0, "expanded": true})).unwrap();
+        s.execute("filter.blur.gaussianBlur", json!({"radius": 1})).unwrap();
+        assert_eq!(filters(&s), 2);
+        assert!(!s.active().unwrap().fx_collapsed.contains(&smart), "a second filter keeps the list the user opened (background: {background})");
+    }
+}
+
 /// Transfer Effects changes the layer it moves the effects to, so that is the layer whose
 /// disclosure follows the option, not the active layer or the one the effects came from.
 #[test]

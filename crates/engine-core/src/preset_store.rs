@@ -17,20 +17,20 @@
 //! preview ([`GrayTile::preview`], at most [`PREVIEW_SIDE`] px), which the Brushes panel and the
 //! picker draw. Opening the store reads previews, never a full tip, and once a group is written
 //! its presets drop their bitmaps the same way. A tip is decoded when its brush is used
-//! ([`PresetStoreExt::load_brush_tips`](crate::preset_store::PresetStoreExt::load_brush_tips): picking a preset, a stroke naming one, exporting), and kept in a
+//! ([`Session::load_brush_tips`]: picking a preset, a stroke naming one, exporting), and kept in a
 //! byte-capped least-recently-used cache ([`TIP_CACHE_BYTES`]), so memory grows with the brushes
 //! in use, not with the size of the library. Stores written before #1843 have no previews: their
 //! tips are decoded once at the next start, a few at a time, and the groups rewritten.
 //!
 //! Built-in presets are never written (they are regenerated on start). The store syncs after
-//! every command that changes the brush presets ([`PresetStoreExt::brush_presets_changed`](crate::preset_store::PresetStoreExt::brush_presets_changed)); only groups
+//! every command that changes the brush presets ([`Session::brush_presets_changed`]); only groups
 //! whose content changed are rewritten. Every write is atomic (temp file + rename) and bounded
 //! ([`MAX_GROUP_BYTES`], [`MAX_TIP_BYTES`], [`MAX_STORE_BYTES`]); corrupt or oversized files are
 //! skipped with a warning and left on disk, never a panic.
 //!
 //! A [`Session`] has no store by default, so headless CLI/MCP sessions and tests never write.
 //! The desktop app opens the store on a background thread ([`open`]) and attaches it with
-//! [`PresetStoreExt::attach_preset_store`](crate::preset_store::PresetStoreExt::attach_preset_store) once loaded, so the first frame never waits for it. The web
+//! [`Session::attach_preset_store`] once loaded, so the first frame never waits for it. The web
 //! app hydrates a bounded memory backend from IndexedDB before accepting edits and commits
 //! changes asynchronously. Gradient presets, including imported `.grd` groups, are small and persist with
 //! the preferences document (`presets.gradients`).
@@ -47,7 +47,6 @@
 //! Legacy and corrupt data are preserved; an existing index is authoritative even when corrupt.
 //! A failed migration leaves the legacy library usable and retries at the next startup.
 
-use crate::actions_cmds::ActionsExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -57,9 +56,8 @@ use photocraft_paint::{BrushPreset, BrushSettings, GrayTile, Pattern, PresetCapt
 use serde::{Deserialize, Serialize};
 
 use crate::Session;
-use crate::actions_cmds::{ActionList, ActionsFile, name_id_shortcuts};
-use craft::automation::actions::ActionsFileError;
 
+mod actions;
 mod patterns;
 pub use patterns::{Loaded as LoadedPattern, MAX_PATTERN_BYTES, PATTERNS_FILE, PREVIEW_SIDE as PATTERN_PREVIEW_SIDE};
 
@@ -508,28 +506,6 @@ pub struct TipCacheStats {
     pub limit: u64,
 }
 
-/// The session's preset store (a session slot of this crate): `None` keeps presets session-only, as
-/// in headless and test sessions. The same store holds the Actions list.
-pub trait PresetStoreExt {
-    /// The attached preset store, if any.
-    fn preset_store(&self) -> Option<&PresetStore>;
-    /// The attached preset store, to change it.
-    fn preset_store_mut(&mut self) -> Option<&mut PresetStore>;
-    /// Record a brush preset change (create, delete, rename, import…): the attached store, if
-    /// any, syncs after the running command.
-    fn brush_presets_changed(&mut self);
-    /// Attach a loaded store: merge its presets into the library (a stored preset replaces the
-    /// built-in of the same name; presets created before the store finished loading win), hide
-    /// deleted built-ins, then sync. Returns the load warnings.
-    fn attach_preset_store(&mut self, opened: Opened) -> Vec<String>;
-    /// Write pending brush preset, Actions and pattern changes to the attached store (no-op without one).
-    fn sync_preset_store(&mut self);
-    /// Load the stored tips of `b` (a preset's settings picked as the tool's brush, or exported) so
-    /// it paints with its full bitmaps. Tips already loaded or embedded are left alone. Fails when
-    /// a tip can't be loaded: its file is missing or corrupt, or there is no preset store.
-    fn load_brush_tips(&self, b: &mut BrushSettings) -> Result<(), String>;
-}
-
 /// The persistent brush preset store attached to a session (see the module docs).
 pub struct PresetStore {
     backend: Box<dyn PresetBackend>,
@@ -542,8 +518,10 @@ pub struct PresetStore {
     /// Tip hash → file size, for every tip file the store owns.
     tips: HashMap<String, u64>,
     index: Option<IndexFile>,
-    /// [`ActionList::revision`] last written (or loaded).
+    /// [`crate::actions_cmds::ActionState::rev`] last loaded, written, or skipped.
     actions_rev: u64,
+    /// Revision acknowledged by a successful definitions write to this backend.
+    actions_written_rev: Option<u64>,
     /// `actions.json` exists but failed to load: left on disk untouched, so it is never written.
     actions_skipped: bool,
     /// The pattern files and index (`patterns.json`).
@@ -568,10 +546,9 @@ pub struct Opened {
     /// Files that were skipped (corrupt, oversized, missing tips).
     pub warnings: Vec<String>,
     /// Recorded actions (`actions.json`). Empty when the file is missing or unreadable.
-    pub actions: ActionList,
-    /// The stored action ids of a PhotoCraft file and the names loading gave them, for the
-    /// shortcut keys attaching moves to names ([`MergedFile::ids`](craft::automation::actions::MergedFile::ids)).
-    action_ids: Vec<(String, String)>,
+    pub actions: Vec<crate::actions_cmds::Action>,
+    action_sets: Vec<String>,
+    action_set_rows: Vec<String>,
     /// Imported and defined patterns (`patterns.json`), in library order; large ones as previews.
     pub patterns: Vec<patterns::Loaded>,
 }
@@ -649,7 +626,7 @@ pub fn open(backend: Box<dyn PresetBackend>) -> Opened {
 
     let loaded_actions = load_actions(backend.as_ref(), &mut warnings);
     let actions_skipped = loaded_actions.is_none();
-    let (actions, action_ids) = loaded_actions.unwrap_or_default();
+    let crate::actions_cmds::ActionsFile { actions, sets: action_sets, set_rows: action_set_rows, .. } = loaded_actions.unwrap_or_default();
     let (patterns, pattern_files) = patterns::load(backend.as_ref(), &mut warnings);
     let mut store = PresetStore {
         backend,
@@ -659,6 +636,7 @@ pub fn open(backend: Box<dyn PresetBackend>) -> Opened {
         tips: HashMap::new(),
         index: None,
         actions_rev: 0,
+        actions_written_rev: None,
         actions_skipped,
         patterns: pattern_files,
         warnings: Vec::new(),
@@ -719,37 +697,30 @@ pub fn open(backend: Box<dyn PresetBackend>) -> Opened {
     let hidden_builtins = index.as_ref().map(|i| i.hidden_builtins.clone()).unwrap_or_default();
     let order = index.as_ref().map(|i| i.order.clone()).unwrap_or_default();
     store.index = index;
-    Opened { store, presets, hidden_builtins, order, warnings, actions, action_ids, patterns }
+    Opened { store, presets, hidden_builtins, order, warnings, actions, action_sets, action_set_rows, patterns }
 }
 
 /// `actions.json`: a missing file is an empty list. Anything else unreadable is a warning.
-/// The saved actions, with the stored action ids their calls were moved off
-/// ([`name_id_calls`](crate::actions_cmds::name_id_calls)); `None` when `actions.json` exists but
-/// could not be loaded.
-fn load_actions(backend: &dyn PresetBackend, warnings: &mut Vec<String>) -> Option<(ActionList, Vec<(String, String)>)> {
+/// The saved actions; `None` when `actions.json` exists but could not be loaded.
+fn load_actions(backend: &dyn PresetBackend, warnings: &mut Vec<String>) -> Option<crate::actions_cmds::ActionsFile> {
     let bytes = match backend.read(ACTIONS_FILE, MAX_ACTIONS_BYTES) {
         Ok(b) => b,
-        Err(e) if missing_file(&e) => return Some((ActionList::new(), Vec::new())),
+        Err(e) if missing_file(&e) => return Some(crate::actions_cmds::ActionsFile::default()),
         Err(e) => {
             warnings.push(format!("actions: {ACTIONS_FILE} skipped: {e}"));
             return None;
         }
     };
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        Err(e) => {
-            warnings.push(format!("actions: {ACTIONS_FILE} skipped: {e}"));
-            return None;
+    match serde_json::from_slice::<crate::actions_cmds::ActionsFile>(&bytes) {
+        Ok(mut file) if file.version == 1 => {
+            crate::actions_cmds::invalidate_duplicate_ids(&mut file.actions);
+            for action in &mut file.actions {
+                action.set_slot = action.set_slot.filter(|&slot| action.set.is_some() && file.set_rows.get(slot) == action.set.as_ref());
+            }
+            Some(file)
         }
-    };
-    match ActionsFile::from_json(text) {
         Ok(file) => {
-            let (mut list, merged) = ActionList::load(file);
-            crate::actions_cmds::name_id_calls(&mut list, &merged.ids);
-            Some((list, merged.ids))
-        }
-        Err(ActionsFileError::Version(version)) => {
-            warnings.push(format!("actions: {ACTIONS_FILE} skipped: unsupported version {version}"));
+            warnings.push(format!("actions: {ACTIONS_FILE} skipped: unsupported version {}", file.version));
             None
         }
         Err(e) => {
@@ -847,7 +818,7 @@ pub fn open_dir_async(root: std::path::PathBuf) -> std::sync::mpsc::Receiver<Ope
 }
 
 impl PresetStore {
-    /// `actions.json` exists but could not be read: it is left as it is and never written.
+    /// The existing Actions record could not be read and must be preserved.
     pub fn actions_load_failed(&self) -> bool {
         self.actions_skipped
     }
@@ -1095,33 +1066,54 @@ impl PresetStore {
     /// Write the Actions list when `rev` differs from the last load or write.
     /// An oversized list is warned once and not retried. An I/O error is warned and retried
     /// on the next command.
-    pub fn sync_actions(&mut self, list: &ActionList) {
-        let rev = list.revision();
+    pub fn sync_actions(&mut self, state: &crate::actions_cmds::ActionState) {
+        self.write_unsynced_actions(state);
+    }
+
+    fn write_unsynced_actions(&mut self, state: &crate::actions_cmds::ActionState) -> bool {
+        let rev = state.rev;
         if self.actions_rev == rev {
-            return;
+            return false;
         }
-        if self.actions_skipped {
-            self.warnings.push(format!("Couldn't save actions: {ACTIONS_FILE} could not be read, so it was left unchanged"));
-            self.actions_rev = rev;
-            return;
-        }
-        let bytes = match list.to_file().to_json() {
-            Ok(text) => text.into_bytes(),
-            Err(e) => {
-                self.warnings.push(format!("Couldn't save actions: {e}"));
+        let bytes = match self.action_bytes(state) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.warnings.push(error);
                 self.actions_rev = rev;
-                return;
+                return false;
             }
         };
-        if bytes.len() as u64 > MAX_ACTIONS_BYTES {
-            self.warnings.push(format!("actions: the action list is too large to save ({} MB limit)", MAX_ACTIONS_BYTES >> 20));
-            self.actions_rev = rev;
-            return;
-        }
         match self.backend.write(ACTIONS_FILE, &bytes) {
-            Ok(()) => self.actions_rev = rev,
-            Err(e) => self.warnings.push(format!("Couldn't save actions: {e}")),
+            Ok(()) => {
+                self.actions_rev = rev;
+                self.actions_written_rev = Some(rev);
+                true
+            }
+            Err(e) => {
+                self.warnings.push(format!("Couldn't save actions: {e}"));
+                false
+            }
         }
+    }
+
+    pub(crate) fn commit_action_definitions(&mut self, state: &crate::actions_cmds::ActionState, rev: u64) -> Result<(), String> {
+        let bytes = self.action_bytes(state)?;
+        self.backend.write(ACTIONS_FILE, &bytes).map_err(|error| format!("Couldn't save actions: {error}"))?;
+        self.actions_rev = rev;
+        self.actions_written_rev = Some(rev);
+        Ok(())
+    }
+
+    fn action_bytes(&self, state: &crate::actions_cmds::ActionState) -> Result<Vec<u8>, String> {
+        if self.actions_skipped {
+            return Err(format!("Couldn't save actions: {ACTIONS_FILE} could not be read, so it was left unchanged"));
+        }
+        let file = crate::actions_cmds::ActionsFile { version: 1, actions: state.list.clone(), sets: state.sets.clone(), set_rows: state.set_rows.clone() };
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|error| format!("Couldn't save actions: {error}"))?;
+        if bytes.len() as u64 > MAX_ACTIONS_BYTES {
+            return Err(format!("actions: the action list is too large to save ({} MB limit)", MAX_ACTIONS_BYTES >> 20));
+        }
+        Ok(bytes)
     }
 }
 
@@ -1130,23 +1122,23 @@ fn builtin_names() -> &'static [String] {
     NAMES.get_or_init(|| photocraft_paint::presets::builtin_shared().iter().map(|p| p.name.clone()).collect())
 }
 
-impl PresetStoreExt for Session {
-    fn preset_store(&self) -> Option<&PresetStore> {
-        self.slot::<Option<PresetStore>>().ok()?.as_ref()
-    }
-    fn preset_store_mut(&mut self) -> Option<&mut PresetStore> {
-        self.slot_mut::<Option<PresetStore>>().ok()?.as_mut()
-    }
-    fn brush_presets_changed(&mut self) {
+impl Session {
+    /// Record a brush preset change (create, delete, rename, import…): the attached store, if
+    /// any, syncs after the running command.
+    pub fn brush_presets_changed(&mut self) {
         self.tools.presets_rev += 1;
     }
 
-    fn attach_preset_store(&mut self, opened: Opened) -> Vec<String> {
-        // A session made before the store's crate was installed has nowhere to keep it.
-        if let Err(error) = self.slot::<Option<PresetStore>>() {
-            return vec![format!("the preset store was not attached: {error}")];
-        }
-        let Opened { store, presets, hidden_builtins, order, mut warnings, actions: disk, action_ids, patterns } = opened;
+    /// Attach a loaded store: merge its presets into the library (a stored preset replaces the
+    /// built-in of the same name; presets created before the store finished loading win), hide
+    /// deleted built-ins, then sync. Returns the load warnings.
+    pub fn attach_preset_store(&mut self, opened: Opened) -> Vec<String> {
+        self.attach_preset_store_with_action_write(opened).0
+    }
+
+    /// Attach as usual and report whether the merged Actions definitions were written.
+    pub fn attach_preset_store_with_action_write(&mut self, opened: Opened) -> (Vec<String>, bool) {
+        let Opened { store, presets, hidden_builtins, order, mut warnings, actions: mut disk, action_sets, action_set_rows, patterns } = opened;
         let builtins = crate::pattern_cmds::builtin();
         for l in patterns {
             let id = l.pattern.id.clone();
@@ -1191,77 +1183,95 @@ impl PresetStoreExt for Session {
                 std::sync::Arc::make_mut(&mut *self.tools.presets).sort_by_key(key);
             }
         }
-        if let Ok(slot) = self.slot_mut::<Option<PresetStore>>() {
-            *slot = Some(store);
-        }
-        // Clear All, Reset or Replace before the store loaded made the session's list the whole
-        // library: it keeps its undo and the ordinary sync writes it over the stored one.
-        // Otherwise in-memory actions (created before the store finished loading) win on name and
-        // disk-only names are appended. An empty session takes the disk list and does not rewrite
-        // it, unless loading moved stored ids to names: that is written once.
-        if std::mem::take(&mut self.actions_mut().replaced_before_attachment) {
-            // The command replaced the action shortcuts too: the stored ids' keys have no action.
-            name_id_shortcuts(self, &[]);
-        } else if self.actions().list.actions().is_empty() && self.actions().list.sets().is_empty() {
-            self.actions_mut().list.replace(disk);
-            name_id_shortcuts(self, &action_ids);
-            let rev = self.actions().list.revision();
-            if let Some(st) = self.preset_store_mut() {
-                st.actions_rev = rev;
-            }
-            if !action_ids.is_empty() {
-                self.actions_mut().list.touch();
+        self.preset_store = Some(store);
+        self.actions.set_rows_revision = self.actions.set_rows_revision.wrapping_add(1);
+        // A replacement made before attachment is already the whole library. Keep its
+        // undo snapshot and let the ordinary sync write the chosen definitions.
+        if std::mem::take(&mut self.actions.replaced_before_attachment) {
+            self.actions.rev = self.actions.rev.max(1);
+        } else if self.actions.list.is_empty() && self.actions.sets.is_empty() && self.actions.set_rows.is_empty() && self.actions.library_undo.is_none() {
+            self.actions.list = disk;
+            self.actions.sets = action_sets;
+            self.actions.set_rows = action_set_rows;
+            self.actions.rev = 1;
+            if let Some(st) = self.preset_store.as_mut() {
+                st.actions_rev = 1;
             }
         } else {
-            name_id_shortcuts(self, &action_ids);
-            let ActionsFile { actions, sets, .. } = disk.to_file();
-            for action in actions {
-                // A name the session already has is refused: the session's wins.
-                let _ = self.actions_mut().list.push(action);
+            let merges_disk = !disk.is_empty() || !action_sets.is_empty() || !action_set_rows.is_empty();
+            actions::pin_disk_targets(self, &mut disk, &mut warnings);
+            let offset = self.actions.set_rows.len();
+            self.actions.set_rows.extend(action_set_rows);
+            for name in action_sets {
+                if !self.actions.sets.contains(&name) {
+                    self.actions.sets.push(name);
+                }
             }
-            for set in sets {
-                let _ = self.actions_mut().list.new_set(&set);
+            for mut action in disk {
+                if action.set_slot.is_some()
+                    || action.action_id.is_some()
+                    || action.legacy_shortcut_owner
+                    || !self.actions.list.iter().any(|have| have.name == action.name)
+                {
+                    action.set_slot = action.set_slot.and_then(|slot| slot.checked_add(offset));
+                    self.actions.list.push(action);
+                }
             }
-            // The merged list differs from the file even when nothing was added.
-            self.actions_mut().list.touch();
+            crate::actions_cmds::invalidate_duplicate_ids(&mut self.actions.list);
+            if merges_disk {
+                self.actions.library_undo = None;
+            }
+            self.actions.rev = self.actions.rev.saturating_add(1).max(1);
         }
         self.brush_presets_changed();
-        self.sync_preset_store();
+        let actions_written = self.sync_preset_store_with_action_write();
         // A brush remembered from the previous run (or picked before the store loaded) may be
         // painting with previews; load the full tips now (a missing one keeps its preview).
         let mut brush = std::mem::take(&mut *self.tools.brush);
         let _ = self.load_brush_tips(&mut brush);
         *self.tools.brush = brush;
-        if let Some(st) = self.preset_store_mut() {
+        if let Some(st) = self.preset_store.as_mut() {
             warnings.extend(st.take_warnings());
         }
-        warnings
+        (warnings, actions_written)
     }
 
-    fn sync_preset_store(&mut self) {
+    /// Write pending brush preset, Actions and pattern changes to the attached store (no-op without one).
+    pub fn sync_preset_store(&mut self) {
+        self.sync_preset_store_with_action_write();
+    }
+
+    /// Whether this store confirmed a successful definitions write for the current Actions revision.
+    pub fn action_definitions_written(&self) -> bool {
+        self.preset_store.as_ref().is_some_and(|store| store.actions_written_rev == Some(self.actions.rev))
+    }
+
+    fn sync_preset_store_with_action_write(&mut self) -> bool {
         let rev = self.tools.presets_rev;
-        // Out of its slot while it reads the session's presets, actions and patterns.
-        let Some(mut st) = self.slot_mut::<Option<PresetStore>>().ok().and_then(Option::take) else { return };
-        if st.synced_rev != Some(rev) {
-            st.sync(&mut self.tools.presets);
-            st.synced_rev = Some(rev);
-            if link_stored_tips(&st, &mut self.tools.brush) {
-                // An embedded tip became a store reference: what the last-brush
-                // persistence would write changed without a command touching the brush.
-                self.tools.brush_changed();
+        if let Some(st) = self.preset_store.as_mut() {
+            if st.synced_rev != Some(rev) {
+                st.sync(&mut self.tools.presets);
+                st.synced_rev = Some(rev);
+                if link_stored_tips(st, &mut self.tools.brush) {
+                    // An embedded tip became a store reference: what the last-brush
+                    // persistence would write changed without a command touching the brush.
+                    self.tools.brush_changed();
+                }
             }
+            let actions_written = st.write_unsynced_actions(&self.actions);
+            st.sync_patterns(&self.patterns);
+            return actions_written;
         }
-        st.sync_actions(&self.actions().list);
-        st.sync_patterns(&self.patterns);
-        if let Ok(slot) = self.slot_mut::<Option<PresetStore>>() {
-            *slot = Some(st);
-        }
+        false
     }
 
-    fn load_brush_tips(&self, b: &mut BrushSettings) -> Result<(), String> {
+    /// Load the stored tips of `b` (a preset's settings picked as the tool's brush, or exported) so
+    /// it paints with its full bitmaps. Tips already loaded or embedded are left alone. Fails when
+    /// a tip can't be loaded: its file is missing or corrupt, or there is no preset store.
+    pub fn load_brush_tips(&self, b: &mut BrushSettings) -> Result<(), String> {
         let load = |r: &mut StoredTile| -> Result<(), String> {
             if r.full.is_none() {
-                let st = self.preset_store().ok_or_else(|| format!("brush tip {} is not available: no preset store is attached", r.key))?;
+                let st = self.preset_store.as_ref().ok_or_else(|| format!("brush tip {} is not available: no preset store is attached", r.key))?;
                 r.full = Some(st.load_tile(r)?);
             }
             Ok(())

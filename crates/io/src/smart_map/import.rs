@@ -21,7 +21,7 @@ pub(crate) const fn code(c: &[u8; 4]) -> i32 {
     i32::from_be_bytes(*c)
 }
 
-const KNOWN: [Known; 53] = [
+const KNOWN: [Known; 55] = [
     Known { class: "GsnB", filter_id: code(b"GsnB"), name: "Gaussian Blur...", command: "filter.blur.gaussianBlur" },
     Known { class: "boxblur", filter_id: 840, name: "Box Blur...", command: "filter.blur.boxBlur" },
     Known { class: "MtnB", filter_id: code(b"MtnB"), name: "Motion Blur...", command: "filter.blur.motionBlur" },
@@ -51,6 +51,10 @@ const KNOWN: [Known; 53] = [
     Known { class: "Tls ", filter_id: code(b"Tls "), name: "Tiles...", command: "filter.stylize.tiles" },
     Known { class: "Lvls", filter_id: code(b"Lvls"), name: "Levels...", command: "image.adjustments.levels" },
     Known { class: "Crvs", filter_id: code(b"Crvs"), name: "Curves...", command: "image.adjustments.curves" },
+    // Measured in Photoshop 2025 mockups: ClrB { ShdL, MdtL, HghL (three longs each), PrsL bool }.
+    Known { class: "ClrB", filter_id: code(b"ClrB"), name: "Color Balance...", command: "image.adjustments.colorBalance" },
+    // Measured in Photoshop 2025 mockups: BrgC { Brgh, Cntr (longs), brightnessMode, useLegacy }.
+    Known { class: "BrgC", filter_id: code(b"BrgC"), name: "Brightness/&Contrast...", command: "image.adjustments.brightnessContrast" },
     // Shadows/Highlights at its defaults stores no `Fltr` (`hasoptions` false).
     Known { class: "adaptCorrect", filter_id: 781, name: "Shado&ws/Highlights...", command: "image.adjustments.shadowsHighlights" },
     // Filters without options (measured in Photoshop): `hasoptions` false, no `Fltr`, only the
@@ -285,9 +289,26 @@ pub(super) const RADIAL_METHOD: [(&[u8; 4], &str); 2] = [(b"Spn ", "spin"), (b"Z
 pub(super) const RADIAL_QUALITY: [(&[u8; 4], &str); 3] = [(b"Drft", "draft"), (b"Gd  ", "good"), (b"Bst ", "best")];
 
 fn channel_key(d: &Descriptor) -> Option<&'static str> {
-    let Some(Value::Reference(items)) = d.get("Chnl") else { return None };
-    let Some(ReferenceItem::Enumerated { value, .. }) = items.first() else { return None };
-    CHANNELS.iter().find(|(c, _)| value.as_bytes() == &c[..]).map(|(_, k)| *k)
+    let Some(Value::Reference(items)) = d.get("Chnl") else {
+        return Some("");
+    };
+    let Some(ReferenceItem::Enumerated { value, .. }) = items.first() else {
+        return Some("");
+    };
+    let b = value.as_bytes();
+    if b == b"Cmps" || b.eq_ignore_ascii_case(b"composite") || b == b"Gry " || b.eq_ignore_ascii_case(b"gray") {
+        return Some("");
+    }
+    if b == b"Rd  " || b.eq_ignore_ascii_case(b"red") {
+        return Some("red");
+    }
+    if b == b"Grn " || b.eq_ignore_ascii_case(b"green") {
+        return Some("green");
+    }
+    if b == b"Bl  " || b.eq_ignore_ascii_case(b"blue") {
+        return Some("blue");
+    }
+    CHANNELS.iter().find(|(c, _)| b == &c[..]).map(|(_, k)| *k)
 }
 
 pub(super) fn adjustment_list(d: &Descriptor) -> Option<Vec<&Descriptor>> {
@@ -307,7 +328,7 @@ fn levels_params(f: &Descriptor) -> Option<J> {
         let key = channel_key(a)?;
         let mut o = Map::new();
         let pair = |k: &str| match a.get(k) {
-            Some(Value::List(v)) if v.len() == 2 => Some((int_value(&v[0])?, int_value(&v[1])?)),
+            Some(Value::List(v)) if v.len() == 2 => Some((level_int(&v[0])?, level_int(&v[1])?)),
             _ => None,
         };
         if let Some((lo, hi)) = pair("Inpt") {
@@ -328,6 +349,16 @@ fn levels_params(f: &Descriptor) -> Option<J> {
         }
     }
     Some(J::Object(out))
+}
+
+fn level_int(v: &Value) -> Option<i32> {
+    match v {
+        Value::Integer(i) => Some(*i),
+        Value::LargeInteger(i) => i32::try_from(*i).ok(),
+        Value::Double(d) if d.is_finite() && d.fract() == 0.0 => Some(*d as i32),
+        Value::UnitFloat { value, .. } if value.is_finite() && value.fract() == 0.0 => Some(*value as i32),
+        _ => None,
+    }
 }
 
 fn int_value(v: &Value) -> Option<i32> {
@@ -612,9 +643,69 @@ fn other_filter_params(class: &str, f: &Descriptor) -> Option<J> {
         }
         ("Lvls", Some(f)) => levels_params(f)?,
         ("Crvs", Some(f)) => curves_params(f)?,
+        ("ClrB", Some(f)) if exact_keys(f, &COLOR_BALANCE_KEYS) => color_balance_params(f)?,
+        ("BrgC", Some(f)) => brightness_contrast_params(f)?,
         _ => return None,
     })
 }
+
+// ---------- Brightness/Contrast ----------
+
+/// Photoshop 2025's `brightnessMode` (enum type, value) next to `useLegacy` when it is off.
+pub(super) const BRIGHTNESS_MODE_MODERN: (&str, &str) = ("brightnessModeType", "brightnessModeModern");
+const BRIGHTNESS_CONTRAST_KEYS: [&str; 4] = ["Brgh", "Cntr", "brightnessMode", "useLegacy"];
+
+/// `image.adjustments.brightnessContrast` params for a `BrgC` filter: `Brgh` and `Cntr` longs in
+/// the dialog's ranges and `useLegacy`. A `brightnessMode` other than modern (only modern is
+/// measured) or any other key keeps the filter verbatim.
+fn brightness_contrast_params(f: &Descriptor) -> Option<J> {
+    if !only_keys(f, &BRIGHTNESS_CONTRAST_KEYS) {
+        return None;
+    }
+    let legacy = match f.get("useLegacy") {
+        None => false,
+        Some(_) => bool_at(f, "useLegacy")?,
+    };
+    if let Some(mode) = f.get("brightnessMode") {
+        let Value::Enumerated { type_id, value } = mode else { return None };
+        let (t, v) = BRIGHTNESS_MODE_MODERN;
+        if legacy || !type_id.is(t) || !value.is(v) {
+            return None;
+        }
+    }
+    let contrast_lo = if legacy { -100 } else { -50 };
+    Some(json!({"brightness": int_in(f, "Brgh", -150, 150)?, "contrast": int_in(f, "Cntr", contrast_lo, 100)?, "legacy": legacy}))
+}
+
+// ---------- Color Balance ----------
+
+/// The tones of a `ClrB` descriptor, in the order Photoshop writes them, and our param names.
+pub(super) const COLOR_BALANCE_TONES: [(&str, &str); 3] = [("ShdL", "shadows"), ("MdtL", "midtones"), ("HghL", "highlights")];
+const COLOR_BALANCE_KEYS: [&str; 4] = ["ShdL", "MdtL", "HghL", "PrsL"];
+
+/// `image.adjustments.colorBalance` params for a `ClrB` filter: each tone three longs in
+/// -100..100 (cyan-red, magenta-green, yellow-blue). Any other value keeps the filter verbatim.
+fn color_balance_params(f: &Descriptor) -> Option<J> {
+    let mut out = Map::new();
+    for (key, param) in COLOR_BALANCE_TONES {
+        let Some(Value::List(v)) = f.get(key) else { return None };
+        if v.len() != 3 {
+            return None;
+        }
+        let tone = v
+            .iter()
+            .map(|x| match x {
+                Value::Integer(i) if (-100..=100).contains(i) => Some(json!(i)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        out.insert(param.into(), J::Array(tone));
+    }
+    let Some(Value::Boolean(preserve)) = f.get("PrsL") else { return None };
+    out.insert("preserveLuminosity".into(), J::Bool(*preserve));
+    Some(J::Object(out))
+}
+
 // ---------- Filter Gallery ----------
 //
 // Filter › Filter Gallery stores its effect stack in a `GEfc` filter (filterID `GEfc`). Photoshop
@@ -861,11 +952,22 @@ pub fn filter_from_item(item: &Descriptor) -> SmartFilter {
     let fltr = get_desc(item, "Fltr");
     let class = fltr.map(|f| String::from_utf8_lossy(f.class_id.as_bytes()).into_owned());
     let filter_id = int(item, "filterID").unwrap_or(0);
-    let class = class.or_else(|| KNOWN.iter().find(|k| k.filter_id == filter_id).map(|k| k.class.to_string()));
+    let class = class.or_else(|| KNOWN.iter().find(|k| k.filter_id == filter_id).map(|k| k.class.to_string())).or_else(|| {
+        let n = text_of(item, "Nm  ")?;
+        let trimmed = n.trim_end_matches("...").trim_end_matches('…');
+        match trimmed {
+            "Hue/Saturation" => Some("HStr".to_string()),
+            "Levels" => Some("Lvls".to_string()),
+            "Curves" => Some("Crvs".to_string()),
+            _ => None,
+        }
+    });
     let known = match class.as_deref() {
         Some(camera_raw::CLASS) => camera_raw::import_params(item).map(|p| (camera_raw::COMMAND, p)),
         Some(displace::CLASS) => displace::import_params(item).map(|p| (displace::COMMAND, p)),
-        Some(hue_sat::CLASS) => fltr.and_then(hue_sat::import_params).map(|p| (hue_sat::COMMAND, p)),
+        Some(hue_sat::CLASS | "hueSaturation" | "Hue/Saturation") => fltr.and_then(hue_sat::import_params).map(|p| (hue_sat::COMMAND, p)),
+        Some("Lvls" | "levels" | "Levels") => fltr.and_then(levels_params).map(|p| ("image.adjustments.levels", p)),
+        Some("Crvs" | "curves" | "Curves") => fltr.and_then(curves_params).map(|p| ("image.adjustments.curves", p)),
         Some(perspective_warp::CLASS) => perspective_warp::import_params(item).map(|p| (perspective_warp::COMMAND, p)),
         Some(puppet::CLASS) => puppet::import_params(item).map(|p| (puppet::COMMAND, p)),
         Some(GALLERY_CLASS) => fltr.and_then(|f| gallery_params(item, f)).map(|p| (GALLERY_COMMAND, p)),

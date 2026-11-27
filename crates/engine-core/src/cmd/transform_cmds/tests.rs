@@ -569,6 +569,34 @@ fn transform_targets_fail_gracefully() {
     let _ = s.execute("edit.transform", json!({"matrix": [1, 0, 0, 1, 1e12, 0], "target": "mask"}));
 }
 
+/// The box's live preview of a lone mask lands the values where the commit puts them.
+#[test]
+fn lone_moved_previews_what_the_mask_transform_commits() {
+    let mut s = masked(&[Rect::new(10, 10, 20, 20)], false);
+    let (rest, lifted) = {
+        let st = s.active().unwrap();
+        let surf = lone_target(&st.doc, st.active_layer, &json!({"target": "mask"})).unwrap().unwrap();
+        assert_eq!(target_bounds(&st.doc, surf), Rect::new(10, 10, 20, 20));
+        let mut sel = Surface::new(PixelFormat::GRAY8);
+        sel.fill_rect(Rect::new(10, 10, 20, 20), &[1.0]);
+        let (lifted, rest) = split_gray_selected(surf, &sel).unwrap().unwrap();
+        (rest, lifted)
+    };
+    let quad = [[35.0, 10.0], [45.0, 10.0], [45.0, 20.0], [35.0, 20.0]];
+    let canvas = Rect::new(0, 0, 100, 100);
+    let shown = lone_moved(&rest, &lifted, [10.0, 10.0, 20.0, 20.0], quad, "bicubic", canvas).unwrap();
+    s.execute("edit.transform", json!({"rect": [10, 10, 20, 20], "quad": quad, "target": "mask"})).unwrap();
+    for (x, y) in [(5, 15), (12, 15), (19, 19), (36, 11), (40, 15), (44, 19), (50, 15)] {
+        assert_eq!(shown.sample_channel(x, y, 0), mask_at(&s, x, y), "({x}, {y})");
+    }
+    assert_eq!(shown.sample_channel(15, 15, 0), 1.0, "the old place shows through");
+    assert_eq!(shown.sample_channel(40, 15, 0), 0.0, "the new place hides");
+    // A collapsed box is an error, not a panic.
+    let flat = [[10.0, 10.0], [20.0, 10.0], [20.0, 10.0], [10.0, 10.0]];
+    assert!(lone_moved(&rest, &lifted, [10.0, 10.0, 20.0, 20.0], flat, "bicubic", canvas).is_err());
+    assert!(lone_moved(&rest, &lifted, [10.0, 10.0, 20.0, 20.0], [[f64::NAN; 2]; 4], "bicubic", canvas).is_err());
+}
+
 #[test]
 fn split_gray_selected_rejects_non_gray() {
     let s = Surface::new(PixelFormat::RGBA8);
@@ -603,6 +631,174 @@ fn a_selection_does_not_narrow_a_type_layers_frame() {
     s.execute("select.rect", json!({"x": 10, "y": 10, "width": 5, "height": 10})).unwrap();
     let st = s.active().unwrap();
     assert_eq!(transform_bounds(&st.doc, st.doc.layer(st.active_layer.unwrap()).unwrap()), Rect::new(10, 10, 15, 20));
+}
+/// Two layers: the session's red rect at (10,10)-(30,20) and a blue one at (60,50)-(80,70),
+/// both selected; returns (bottom, top).
+fn two_layers() -> (Session, LayerId, LayerId) {
+    let mut s = session();
+    let a = s.active().unwrap().active_layer.unwrap();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    s.edit("paint", |doc, active| {
+        doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().fill_rect(Rect::new(60, 50, 80, 70), &[0.0, 0.0, 1.0, 1.0]);
+        Ok(())
+    })
+    .unwrap();
+    let b = s.active().unwrap().active_layer.unwrap();
+    (s, a, b)
+}
+
+fn bounds_of(s: &Session, id: LayerId) -> Rect {
+    s.active().unwrap().doc.layer(id).unwrap().surface().unwrap().content_bounds()
+}
+
+#[test]
+fn several_layers_scale_around_one_shared_frame_in_one_step() {
+    let (mut s, a, b) = two_layers();
+    assert_eq!(multi_bounds(&s.active().unwrap().doc, &[a, b]), Rect::new(10, 10, 80, 70));
+    let steps = s.active().unwrap().history.entries().len();
+    // Halve the shared frame about its top-left corner.
+    let r = s.execute("edit.transform", json!({"layers": [a.0, b.0], "quad": [[10, 10], [45, 10], [45, 40], [10, 40]]})).unwrap();
+    assert_eq!(r["rect"], json!([10.0, 10.0, 80.0, 70.0]));
+    assert_eq!(bounds_of(&s, a), Rect::new(10, 10, 20, 15));
+    assert_eq!(bounds_of(&s, b), Rect::new(35, 30, 45, 40));
+    assert_eq!(s.active().unwrap().history.entries().len(), steps + 1, "one history step");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(10, 10, 30, 20));
+    assert_eq!(bounds_of(&s, b), Rect::new(60, 50, 80, 70));
+}
+
+#[test]
+fn several_layers_move_and_rotate_consistently() {
+    let (mut s, a, b) = two_layers();
+    s.execute("edit.transform", json!({"layers": [a.0, b.0], "matrix": [1, 0, 0, 1, 5, 7]})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(15, 17, 35, 27));
+    assert_eq!(bounds_of(&s, b), Rect::new(65, 57, 85, 77));
+    s.execute("edit.undo", json!({})).unwrap();
+    // 180° about the shared centre (45, 40): each rect lands where the other's mirror is.
+    s.execute("edit.transform", json!({"layers": [a.0, b.0], "quad": [[80, 70], [10, 70], [10, 10], [80, 10]], "interpolation": "nearest"})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(60, 60, 80, 70));
+    assert_eq!(bounds_of(&s, b), Rect::new(10, 10, 30, 30));
+}
+
+#[test]
+fn several_layers_accept_relative_transform_params_after_main_merge() {
+    let (mut s, a, b) = two_layers();
+    let steps = s.active().unwrap().history.entries().len();
+    s.execute("edit.transform", json!({"layers": [a.0, b.0], "dx": 5, "dy": 7})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(15, 17, 35, 27));
+    assert_eq!(bounds_of(&s, b), Rect::new(65, 57, 85, 77));
+    assert_eq!(s.active().unwrap().history.entries().len(), steps + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(10, 10, 30, 20));
+    assert_eq!(bounds_of(&s, b), Rect::new(60, 50, 80, 70));
+}
+
+#[test]
+fn several_layers_refuse_when_one_is_locked_and_skip_the_empty() {
+    let (mut s, a, b) = two_layers();
+    s.execute("layer.new.layer", json!({})).unwrap();
+    let empty = s.active().unwrap().active_layer.unwrap();
+    assert_eq!(multi_targets(&s.active().unwrap().doc, &[a, b, empty]), vec![a, b]);
+    s.edit("lock", |doc, _| {
+        doc.layer_mut(b).unwrap().locks.position = true;
+        Ok(())
+    })
+    .unwrap();
+    let before = s.active().unwrap().history.entries().len();
+    assert!(s.execute("edit.transform", json!({"layers": [a.0, b.0], "matrix": [1, 0, 0, 1, 5, 0]})).is_err());
+    assert_eq!(bounds_of(&s, a), Rect::new(10, 10, 30, 20), "nothing moved");
+    assert_eq!(s.active().unwrap().history.entries().len(), before);
+    // One layer left: the single-layer path, with its own frame.
+    s.execute("edit.transform", json!({"layers": [a.0, empty.0], "matrix": [1, 0, 0, 1, 5, 0]})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(15, 10, 35, 20));
+}
+
+#[test]
+fn flip_and_rotate_turn_every_selected_layer_around_the_shared_box() {
+    let (mut s, a, b) = two_layers();
+    s.execute("layer.select", json!({"layer": a.0, "mode": "add"})).unwrap();
+    let steps = s.active().unwrap().history.entries().len();
+    s.execute("edit.transform.flipHorizontal", json!({})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(60, 10, 80, 20));
+    assert_eq!(bounds_of(&s, b), Rect::new(10, 50, 30, 70));
+    assert_eq!(s.active().unwrap().history.entries().len(), steps + 1, "one step");
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.transform.rotate180", json!({})).unwrap();
+    assert_eq!(bounds_of(&s, a), Rect::new(60, 60, 80, 70));
+    assert_eq!(bounds_of(&s, b), Rect::new(10, 10, 30, 30));
+    s.execute("edit.undo", json!({})).unwrap();
+    // A named layer still turns alone, around its own box.
+    s.execute("edit.transform.flipVertical", json!({"layer": a.0})).unwrap();
+    assert_eq!((bounds_of(&s, a), bounds_of(&s, b)), (Rect::new(10, 10, 30, 20), Rect::new(60, 50, 80, 70)));
+}
+
+#[test]
+fn warp_applies_one_shared_warp_to_every_listed_layer_in_one_step() {
+    let (mut s, a, b) = two_layers();
+    let before = (bounds_of(&s, a), bounds_of(&s, b));
+    let steps = s.active().unwrap().history.entries().len();
+    let r = s.execute("edit.transform.warp", json!({"layers": [a.0, b.0], "style": "arc", "bend": 50})).unwrap();
+    assert_eq!(r["rect"], json!([10, 10, 80, 70]), "the shared box");
+    assert_ne!(bounds_of(&s, a), before.0);
+    assert_ne!(bounds_of(&s, b), before.1);
+    assert_eq!(s.active().unwrap().history.entries().len(), steps + 1);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((bounds_of(&s, a), bounds_of(&s, b)), before);
+    // A locked layer refuses the whole warp.
+    s.edit("lock", |doc, _| {
+        doc.layer_mut(b).unwrap().locks.position = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.execute("edit.transform.warp", json!({"layers": [a.0, b.0], "style": "arc", "bend": 50})).is_err());
+    assert_eq!(bounds_of(&s, a), before.0);
+}
+
+#[test]
+fn several_layers_convert_the_background_for_transform_and_warp() {
+    for warp in [false, true] {
+        let mut s = session();
+        let bg = s.active().unwrap().doc.layers[0].id;
+        let layer = s.active().unwrap().active_layer.unwrap();
+        assert!(s.active().unwrap().doc.is_background(bg));
+        let before = s.active().unwrap().doc.clone();
+        let steps = s.active().unwrap().history.past_len();
+        if warp {
+            s.execute("edit.transform.warp", json!({"layers": [bg.0, layer.0], "style": "arc", "bend": 20})).unwrap();
+        } else {
+            s.execute("edit.transform", json!({"layers": [bg.0, layer.0], "dx": 5})).unwrap();
+        }
+        let st = s.active().unwrap();
+        assert!(!st.doc.is_background(bg));
+        assert!(st.doc.layer(bg).unwrap().surface().unwrap().format().alpha);
+        assert_eq!(st.history.past_len(), steps + 1);
+        s.execute("edit.undo", json!({})).unwrap();
+        assert!(s.active().unwrap().doc == before);
+    }
+}
+
+#[test]
+fn an_empty_warp_target_list_never_falls_back_to_the_active_layer() {
+    for layers in [json!([]), json!([u64::MAX]), json!(["invalid"])] {
+        let mut s = session();
+        let before = s.active().unwrap().doc.clone();
+        let steps = s.active().unwrap().history.past_len();
+        assert!(s.execute("edit.transform.warp", json!({"layers": layers, "style": "arc", "bend": 50})).is_err());
+        assert!(s.active().unwrap().doc == before);
+        assert_eq!(s.active().unwrap().history.past_len(), steps);
+    }
+}
+
+#[test]
+fn several_layers_preflight_the_selection_pixel_budget() {
+    let (mut s, a, b) = two_layers();
+    s.execute("select.rect", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let steps = s.active().unwrap().history.past_len();
+    let err = s.execute("edit.transform", json!({"layers": [a.0, b.0], "matrix": [50, 0, 0, 50, 0, 0]})).unwrap_err().to_string();
+    assert!(err.contains("selection"), "{err}");
+    assert!(s.active().unwrap().doc == before);
+    assert_eq!(s.active().unwrap().history.past_len(), steps);
 }
 
 /// #5297: the box Free Transform opens with a selection is the selection's own rectangle,
@@ -908,6 +1104,45 @@ fn a_stroked_soft_shapes_frame_matches_the_hard_shapes() {
     }
 }
 
+/// Smart Objects preserve their placed canvas bounds for transform framing and snapping,
+/// rather than auto-fitting/trimming to non-transparent pixels like a raster layer.
+#[test]
+fn smart_object_transform_frame_matches_placed_canvas_bounds_not_trimmed_pixels() {
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width": 200, "height": 200})).unwrap();
+
+    // Create a 100x100 source document with only a small 20x20 opaque square in the middle (40, 40, 60, 60).
+    let mut src_doc = Document::new("source", photocraft_geom::Size::new(100, 100), photocraft_color::ColorMode::Rgb, photocraft_color::SampleType::U8);
+    let mut surf = Surface::new(photocraft_color::PixelFormat::RGBA8);
+    surf.fill_rect(Rect::new(40, 40, 60, 60), &[1.0, 0.0, 0.0, 1.0]);
+    src_doc.layers.push(Layer::new("pixels", LayerContent::Raster(surf.clone())));
+    let bytes = crate::smart_cmds::encode_source(&src_doc).unwrap();
+
+    // Place the bytes into the active document at 100% scale at offset (10, 20).
+    let p = json!({"fit": false, "center": [60, 70]}); // center 60, 70 -> top-left at (60 - 50, 70 - 50) = (10, 20)
+    let r = crate::file_cmds::place_bytes(&mut s, "clipart.pcraft", bytes, None, &p).unwrap();
+    let id = photocraft_doc::LayerId(r["layer"].as_u64().unwrap());
+
+    let st = s.active().unwrap();
+    let l = st.doc.layer(id).unwrap();
+
+    // The Smart Object's rendered cache has non-transparent pixels only in (50..70, 60..80) (i.e. 40+10..60+10, 40+20..60+20).
+    let content_px = photocraft_compose::bounds::content_bounds(l.surface().unwrap());
+    assert_eq!(content_px, Rect::new(50, 60, 70, 80), "only the central 20x20 is opaque");
+
+    // But the transform frame and snapping box must cover the whole 100x100 placed canvas (10, 20, 110, 120)!
+    let b = transform_bounds(&st.doc, l);
+    assert_eq!(b, Rect::new(10, 20, 110, 120), "transform frame covers the full placed canvas, not just opaque pixels");
+    assert_eq!(transform_frame(&st.doc, l), Rect::new(10, 20, 110, 120));
+    assert_eq!(crate::snap::layer_rect(&st.doc, id), Some([10.0, 20.0, 110.0, 120.0]));
+
+    // Moving the layer by dx=15, dy=-5 shifts the frame accordingly.
+    s.execute("layer.translate", json!({"layer": id.0, "dx": 15, "dy": -5})).unwrap();
+    let st = s.active().unwrap();
+    let l = st.doc.layer(id).unwrap();
+    assert_eq!(transform_bounds(&st.doc, l), Rect::new(25, 15, 125, 115));
+}
+
 /// Free Transform of a layer's own transparency (⌘-click its thumbnail) takes all of it and leaves
 /// no ghost where it was, as Photoshop does and as Move already did (#5595). Photoshop 2025, an
 /// anti-aliased 60 px ellipse moved 150 px with Free Transform: no pixel left behind.
@@ -990,4 +1225,93 @@ fn step_name_transform_path_is_the_only_name_taken() {
         assert!(s.execute("edit.transform", wrong).is_err(), "{bad_name}");
     }
     assert_eq!(s.active().unwrap().history.past_len(), steps, "a refused name changes nothing");
+}
+
+/// A group holding type as it comes from a PSD: Photoshop's rendering (a purple block standing in
+/// for it, so a re-render by our engine would show) and its `TySh`, with a font we don't have.
+fn group_with_imported_type(s: &mut Session) -> (LayerId, LayerId) {
+    s.edit("type", |doc, active| {
+        let mut t = photocraft_doc::TextLayer { text: "1. Hello!".into(), font_family: "No Such Font".into(), size_pt: 26.0, ..Default::default() };
+        t.transform = Affine::translate(30.0, 30.0);
+        t.psd_raw = Some(std::sync::Arc::new(photocraft_text::psd::build_tysh(&t, 72.0, None).unwrap()));
+        let fmt = doc.pixel_format();
+        let mut cache = Surface::new(fmt);
+        cache.fill_rect(Rect::new(30, 20, 60, 30), &photocraft_raster::from_rgba(&fmt, [0.4, 0.2, 0.6, 1.0]));
+        t.cache = Some(cache);
+        let text = Layer::new("1. Hello!", LayerContent::Text(t));
+        let text_id = text.id;
+        let group = Layer::group("design", vec![text]);
+        let id = doc.insert_above(None, group);
+        *active = Some(id);
+        Ok((id, text_id))
+    })
+    .unwrap()
+}
+
+fn text_of(s: &Session, id: LayerId) -> photocraft_doc::TextLayer {
+    match &s.active().unwrap().doc.layer(id).unwrap().content {
+        LayerContent::Text(t) => t.clone(),
+        other => panic!("not a type layer: {}", other.kind_name()),
+    }
+}
+
+#[test]
+fn moving_a_group_with_free_transform_keeps_its_imported_type_as_rendered() {
+    // Free Transform's box dragged over a group re-rendered the type in it with our engine, so
+    // imported type lost what only Photoshop's rendering had (a list number, its tracking).
+    // A move keeps the rendering and moves it, as the Move tool does.
+    let purple = |t: &photocraft_doc::TextLayer, x: i32, y: i32| {
+        let c = t.cache.as_ref().unwrap();
+        let px = photocraft_raster::to_rgba(&c.format(), &c.pixel(x, y));
+        (px[0] - 0.4).abs() < 0.01 && (px[1] - 0.2).abs() < 0.01 && (px[2] - 0.6).abs() < 0.01 && px[3] > 0.99
+    };
+    for layers in [false, true] {
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 100, "height": 80})).unwrap();
+        let (group, text) = group_with_imported_type(&mut s);
+        let target = if layers { json!({"layers": [group.0]}) } else { json!({"layer": group.0}) };
+        let before = text_of(&s, text);
+        // A whole-pixel move: the same pixels, shifted.
+        let mut p = target.clone();
+        p["matrix"] = json!([1, 0, 0, 1, 5, -3]);
+        s.execute("edit.transform", p).unwrap();
+        let after = text_of(&s, text);
+        assert_eq!(after.cache.as_ref().unwrap().content_bounds(), Rect::new(35, 17, 65, 27), "layers {layers}");
+        assert!(purple(&after, 40, 20), "layers {layers}: not re-rendered");
+        assert_eq!(after.transform.m[4..], [35.0, 27.0]);
+        let tysh = photocraft_text::psd::parse_tysh(after.psd_raw.as_deref().unwrap()).unwrap();
+        assert_eq!((tysh.transform.m[4], tysh.transform.m[5]), (35.0, 27.0), "layers {layers}: the PSD position moves with it");
+        let (old, new) = (before.psd_raw.unwrap(), after.psd_raw.unwrap());
+        assert_eq!((&new[..34], &new[50..]), (&old[..34], &old[50..]), "layers {layers}: only the TySh translation changes");
+        // A move by part of a pixel, as a drag at a zoom below 100 % makes: resampled, not re-rendered.
+        let mut p = target.clone();
+        p["matrix"] = json!([1, 0, 0, 1, 2.5, 0.25]);
+        s.execute("edit.transform", p).unwrap();
+        let after = text_of(&s, text);
+        assert!(purple(&after, 50, 22), "layers {layers}: not re-rendered");
+        assert_eq!(after.transform.m[4..], [37.5, 27.25]);
+        let tysh = photocraft_text::psd::parse_tysh(after.psd_raw.as_deref().unwrap()).unwrap();
+        assert_eq!((tysh.transform.m[4], tysh.transform.m[5]), (37.5, 27.25), "layers {layers}");
+        // Scaling still renders the type from its new transform.
+        let mut p = target.clone();
+        p["matrix"] = json!([2, 0, 0, 2, -30, -20]);
+        s.execute("edit.transform", p).unwrap();
+        assert!(!purple(&text_of(&s, text), 50, 22), "layers {layers}: scaled type is re-rendered");
+    }
+}
+
+#[test]
+fn moved_type_with_nothing_rendered_is_rendered() {
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let (group, text) = group_with_imported_type(&mut s);
+    s.edit("drop cache", |doc, _| {
+        if let Some(LayerContent::Text(t)) = doc.layer_mut(text).map(|l| &mut l.content) {
+            t.cache = None;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.transform", json!({"layer": group.0, "rect": [30, 20, 60, 30], "matrix": [1, 0, 0, 1, 1, 0]})).unwrap();
+    assert!(text_of(&s, text).cache.is_some());
 }

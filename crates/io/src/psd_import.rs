@@ -911,7 +911,7 @@ fn be_to_ne_plane(plane: &[u8], s: SampleType, n: usize) -> craft_psd::Result<Ve
 }
 
 pub(crate) fn unicode_names(data: &[u8]) -> Vec<String> {
-    craft_psd::unicode_names::records(data)
+    craft_psd_names::unicode_names::records(data)
         .map(|b| {
             let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
             String::from_utf16_lossy(&units).trim_end_matches('\0').to_string()
@@ -1206,6 +1206,9 @@ fn read_initial_metadata(
         }
     }
     crate::guides_map::apply_colors(doc);
+    // craft-psd transcodes a layered TIFF's linked-layer blocks itself now. The repair of files an
+    // older PhotoCraft saved with little-endian linked-layer descriptors (`repair_linked_layers`,
+    // in the removed crates/psd) is not ported to craft-psd yet: such files keep their blocks.
     doc.metadata.psd_global_blocks.extend(global.iter().cloned());
     // A 16/32-bit file whose layer block can't be parsed would otherwise open as a flattened
     // file without a word (#2700). The raw block is kept, but a PSD save writes the document's

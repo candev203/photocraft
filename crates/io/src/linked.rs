@@ -256,6 +256,28 @@ mod tests {
         assert_eq!(source_size_probe(&[]), None);
     }
 
+    /// Finding one embedded file reads only the headers it passes and gives what a full parse
+    /// finds, in a later block too; a truncated block or an unknown uuid finds nothing.
+    #[test]
+    fn find_in_blocks_matches_a_full_parse() {
+        let file = |uuid: &str, len: usize| LinkedFile { uuid: uuid.into(), file_name: format!("{uuid}.png"), bytes: vec![uuid.len() as u8; len] };
+        let first: Vec<u8> = [file("a", 5), file("bb", 7), file("ccc", 0)].iter().flat_map(encode_linked_file).collect();
+        let second: Vec<u8> = [file("dddd", 9)].iter().flat_map(encode_linked_file).collect();
+        let blocks = [(b"lnk2", first.as_slice()), (b"lnk3", second.as_slice())];
+        let all: Vec<LinkedFile> = blocks.iter().flat_map(|(_, d)| parse_linked_files(d)).collect();
+        assert_eq!(all.len(), 4);
+        for f in &all {
+            assert_eq!(find_in_blocks(blocks, &f.uuid).as_ref(), Some(f), "{}", f.uuid);
+        }
+        assert_eq!(find_in_blocks(blocks, "missing"), None);
+        assert_eq!(find_in_blocks(blocks, ""), None);
+        assert_eq!(find_in_blocks([(b"lnkE", first.as_slice())], "a"), None, "not a linked-layer block");
+        for cut in [0, 3, 8, 20, first.len() - 1] {
+            let truncated = &first[..cut];
+            assert_eq!(find_in_blocks([(b"lnk2", truncated)], "bb"), parse_linked_files(truncated).into_iter().find(|f| f.uuid == "bb"), "cut at {cut}");
+        }
+    }
+
     /// Malformed JPEG marker walks end without a size and without panicking or looping.
     #[test]
     fn jpeg_size_rejects_malformed_marker_walks() {

@@ -115,6 +115,25 @@ fn injected_copy_buffer_failure_does_not_change_document_or_clipboard() {
 }
 
 #[test]
+fn injected_fill_result_reservation_failure_keeps_pixels_and_history() {
+    let mut s = session();
+    let st = s.active().unwrap();
+    let id = st.active_layer.unwrap();
+    let before = st.doc.layer(id).unwrap().surface().unwrap().clone();
+    let revision = st.revision;
+    let history_len = st.history.past_len();
+
+    crate::allocation::fail_next_for_test();
+    let result = s.execute("edit.fill", json!({"color": "#00ff00"}));
+
+    assert!(result.as_ref().is_err_and(|e| e.to_string().contains("not enough memory for blending pixels")));
+    let st = s.active().unwrap();
+    assert_eq!(st.doc.layer(id).unwrap().surface(), Some(&before));
+    assert_eq!(st.revision, revision);
+    assert_eq!(st.history.past_len(), history_len);
+}
+
+#[test]
 fn injected_paste_failure_does_not_change_document_or_clipboard() {
     let mut s = session();
     s.execute("select.rect", json!({"x": 10, "y": 10, "width": 8, "height": 8})).unwrap();
@@ -992,6 +1011,50 @@ fn paste_keeps_a_psd_embedded_smart_object_openable() {
         crate::smart_cmds::source_bytes(&s.active().unwrap().doc.metadata, &sm.source).is_some(),
         "the pasted PSD-embedded linked source must resolve (#3584)"
     );
+}
+
+/// Duplicate Layer into another open document (`layer.copyToDocument`) or into a new one takes
+/// the PSD-embedded files its smart objects name along, as Paste does (#3584): the copies only
+/// kept their pixels, and the saved PSD had no contents for them (Photoshop asked to relink).
+#[test]
+fn duplicating_to_another_document_keeps_psd_embedded_contents() {
+    use std::sync::Arc;
+    let mut s = session();
+    s.execute("layer.smartObjects.convertToSmartObject", json!({})).unwrap();
+    let outer = s.active().unwrap().active_layer.unwrap();
+    s.edit("embedded linked source", |doc, _| {
+        let LayerContent::Smart(sm) = &mut doc.layer_mut(outer).ok_or(EngineError::NoDocument)?.content else {
+            return Err(EngineError::Other("not a smart object".into()));
+        };
+        sm.source = photocraft_doc::SmartSource::Linked { path: "uuid-1".into() };
+        let used = photocraft_io::linked::LinkedFile { uuid: "uuid-1".into(), file_name: "in.png".into(), bytes: vec![1, 2, 3, 4] };
+        let other = photocraft_io::linked::LinkedFile { uuid: "uuid-2".into(), file_name: "other.png".into(), bytes: vec![5, 6] };
+        let mut block = photocraft_io::linked::encode_linked_file(&used);
+        block.extend(photocraft_io::linked::encode_linked_file(&other));
+        doc.metadata.psd_global_blocks.push((*b"8BIM", *b"lnk2", Arc::new(block)));
+        Ok(())
+    })
+    .unwrap();
+    let resolves = |s: &Session| {
+        let st = s.active().unwrap();
+        let doc = &st.doc;
+        let LayerContent::Smart(sm) = &doc.layer(st.active_layer.unwrap()).unwrap().content else { panic!("a smart object") };
+        let used = crate::smart_cmds::source_bytes(&doc.metadata, &sm.source).map(|(_, b)| b.to_vec());
+        let other = photocraft_io::linked::find_linked_file(&doc.metadata, "uuid-2").is_some();
+        (used, other)
+    };
+
+    s.execute("file.new", json!({"width": 40, "height": 30})).unwrap();
+    s.execute("layer.copyToDocument", json!({"source": 0, "document": 1, "layers": [outer.0]})).unwrap();
+    assert_eq!(resolves(&s), (Some(vec![1, 2, 3, 4]), false), "the copy's contents come along, only those");
+    // Copying it again doesn't add the file twice.
+    s.execute("layer.copyToDocument", json!({"source": 0, "document": 1, "layers": [outer.0]})).unwrap();
+    let blocks = s.active().unwrap().doc.metadata.psd_global_blocks.iter().filter(|(_, k, _)| k == b"lnk2").count();
+    assert_eq!(blocks, 1);
+
+    s.set_active(0);
+    s.execute("layer.duplicate", json!({"layer": outer.0, "document": "new"})).unwrap();
+    assert_eq!(resolves(&s), (Some(vec![1, 2, 3, 4]), false), "Duplicate Layer › Document: New");
 }
 
 /// Type and shape layers copy their rendered pixels too; groups and adjustments have none.

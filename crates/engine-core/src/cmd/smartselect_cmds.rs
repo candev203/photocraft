@@ -347,24 +347,6 @@ pub fn find_object(doc: &Document, layer: Option<LayerId>, all_layers: bool, x: 
 /// Most objects remembered by [`ObjectFinderCache`].
 pub const OBJECT_FINDER_ENTRIES: usize = 12;
 
-/// Object Selection on a session: its Object Finder results (a session slot of this module).
-pub trait SmartSelectExt {
-    /// Object Selection's Object Finder results (#4087), shared by the hover preview and the
-    /// click that commits it; valid while the pixels are unchanged.
-    fn object_finder(&self) -> &ObjectFinderCache;
-    /// The Object Finder results, to change them.
-    fn object_finder_mut(&mut self) -> &mut ObjectFinderCache;
-}
-
-impl SmartSelectExt for Session {
-    fn object_finder(&self) -> &ObjectFinderCache {
-        self.slot_or_default::<ObjectFinderCache>()
-    }
-    fn object_finder_mut(&mut self) -> &mut ObjectFinderCache {
-        self.slot_or_default_mut::<ObjectFinderCache>()
-    }
-}
-
 /// Object Finder results for one document's pixels (#4087): hovering over an object already
 /// found, or clicking it, answers at once. Keyed like [`SubjectCache`] (valid while the pixels
 /// are the same, the document held weakly) plus the sampled layer; a lookup hits any cached
@@ -564,13 +546,13 @@ fn object_at_point(s: &mut Session, p: &Value, (x, y): (f32, f32)) -> Result<Val
     check_sampled_pixels(&d.doc, d.active_layer, all_layers, Rect::from_xywh(x.floor() as i32, y.floor() as i32, 1, 1))?;
     let target = sampled_target(&d.doc, d.active_layer, all_layers);
     let canvas = d.doc.bounds();
-    let region = match s.object_finder().lookup(&d.doc, target, x, y) {
+    let region = match s.object_finder.lookup(&d.doc, target, x, y) {
         Some(r) => Some(r),
         None => {
             let doc = std::sync::Arc::clone(&d.doc);
             let found = find_object(&doc, d.active_layer, all_layers, x, y).map(std::sync::Arc::new);
             if let Some(r) = &found {
-                s.object_finder_mut().insert(&doc, target, std::sync::Arc::clone(r));
+                s.object_finder.insert(&doc, target, std::sync::Arc::clone(r));
             }
             found
         }
@@ -580,7 +562,7 @@ fn object_at_point(s: &mut Session, p: &Value, (x, y): (f32, f32)) -> Result<Val
     let out = apply(s, "Object Selection", region.as_deref(), mode(p, "replace"))?;
     if let Some(d) = s.active() {
         let doc = std::sync::Arc::clone(&d.doc);
-        s.object_finder_mut().follow(&doc);
+        s.object_finder.follow(&doc);
     }
     Ok(out)
 }
@@ -616,6 +598,7 @@ fn object_selection(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let rect = rect_param(p).ok_or_else(|| bad("select.object", "needs \"rect\": [x, y, w, h] or \"point\": [x, y]"))?;
     let all_layers = b(p, "sampleAllLayers", false);
+    let backend = crate::matting_cmds::backend_param("select.object", p)?;
     let d = s.active().ok_or(EngineError::NoDocument)?;
     // The tool's drag over an empty area: the reference application finds nothing but still
     // records the step (#12861); scripts keep the #5246 error.
@@ -624,6 +607,15 @@ fn object_selection(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "selected": selected, "changed": false }));
     }
     check_sampled_pixels(&d.doc, d.active_layer, all_layers, rect)?;
+    if backend.wants_model() {
+        // The model looks at the box plus a margin, so an object the box cuts still reads as
+        // a whole; the selection stays inside the box.
+        let margin = (rect.width().max(rect.height()) / 10).max(16) as i32;
+        let view = Rect::new(rect.x0 - margin, rect.y0 - margin, rect.x1 + margin, rect.y1 + margin).intersect(&d.doc.bounds());
+        return model_selection(s, p, backend, "select.object", "Object Selection", view, Some(rect), move |smp, doc| {
+            grabcut::object_select(smp, doc.bounds(), rect, 160_000)
+        });
+    }
     let canvas = d.doc.bounds();
     let found = with_sampler(s, all_layers, |smp, doc| grabcut::object_select(smp, doc.bounds(), rect, 160_000))?;
     apply(s, "Object Selection", object_edge(canvas, p, found.as_ref()).as_deref(), mode(p, "replace"))
@@ -654,34 +646,94 @@ impl SubjectCache {
     }
 }
 
+/// Select › Subject: like Photoshop, the active layer's pixels unless `sampleAllLayers` (the
+/// composite of every visible layer would select subjects on the layers around it). The search
+/// is kept to the layer's own pixels, so a placed photo that doesn't fill the canvas isn't taken
+/// for the subject against the empty canvas around it, and the edge gets the same light
+/// refinement as Remove Background.
 fn select_subject(s: &mut Session, p: &Value) -> Result<Value> {
-    // The selected layer's pixels; the composite only when no pixel layer is selected.
     let all_layers = b(p, "sampleAllLayers", false);
+    let backend = crate::matting_cmds::backend_param("select.subject", p)?;
+    if backend.wants_model() {
+        let d = s.active().ok_or(EngineError::NoDocument)?;
+        let area = d.active_layer.and_then(|id| d.doc.layer(id)).map_or(d.doc.bounds(), |l| crate::cutout_cmds::subject_area(l, d.doc.bounds(), all_layers));
+        return model_selection(s, p, backend, "select.subject", "Select Subject", area, None, move |smp, _| {
+            let r = subject::select_subject(smp, area)?;
+            let refined = matting::refine_mask(smp, &matting::region_reader(&r), r.bbox, area, &crate::cutout_cmds::REFINE);
+            Some(refined.unwrap_or(r))
+        });
+    }
     let d = s.active().ok_or(EngineError::NoDocument)?;
     // What `with_doc_sampler` samples: the active layer's pixels, else the composite.
     let target = d.active_layer.filter(|id| !all_layers && d.doc.layer(*id).and_then(Layer::surface).is_some());
-    let c = s.slot_or_default::<SubjectCache>();
+    let c = &s.subject_cache;
     let hit = c.target == target && c.doc.upgrade().is_some_and(|old| crate::layer_multi_cmds::same_pixels(&old, &d.doc));
     let region = if hit {
         c.region.clone()
     } else {
         let doc = std::sync::Arc::clone(&d.doc);
-        let region = with_doc_sampler(&doc, d.active_layer, all_layers, |smp, doc| subject::select_subject(smp, doc.bounds())).map(std::sync::Arc::new);
-        *s.slot_or_default_mut::<SubjectCache>() = SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, region: region.clone() };
+        let area = d.active_layer.and_then(|id| doc.layer(id)).map_or(doc.bounds(), |l| crate::cutout_cmds::subject_area(l, doc.bounds(), all_layers));
+        let region = with_doc_sampler(&doc, d.active_layer, all_layers, |smp, _| {
+            let r = subject::select_subject(smp, area)?;
+            let refined = matting::refine_mask(smp, &matting::region_reader(&r), r.bbox, area, &crate::cutout_cmds::REFINE);
+            Some(refined.unwrap_or(r))
+        })
+        .map(std::sync::Arc::new);
+        s.subject_cache = SubjectCache { doc: std::sync::Arc::downgrade(&doc), doc_id: Some(doc.id), target, region: region.clone() };
         region
     };
     let out = apply(s, "Select Subject", region.as_deref(), mode(p, "replace"))?;
     // Follow the document past the selection edit just made (same pixels), so a short history
     // dropping the older state doesn't turn the next repeat into a miss.
-    let cache = s.slot_or_default::<SubjectCache>();
-    let follow = s
-        .active()
-        .filter(|d| cache.doc_id == Some(d.doc.id) && cache.doc.upgrade().is_some_and(|old| crate::layer_multi_cmds::same_pixels(&old, &d.doc)))
-        .map(|d| std::sync::Arc::downgrade(&d.doc));
-    if let Some(doc) = follow {
-        s.slot_or_default_mut::<SubjectCache>().doc = doc;
+    if let Some(d) = s.active()
+        && s.subject_cache.doc_id == Some(d.doc.id)
+        && s.subject_cache.doc.upgrade().is_some_and(|old| crate::layer_multi_cmds::same_pixels(&old, &d.doc))
+    {
+        s.subject_cache.doc = std::sync::Arc::downgrade(&d.doc);
     }
     Ok(out)
+}
+
+/// Select Subject and Object Selection on the neural model, as a background job (it takes
+/// seconds on the CPU): the model's matte over `area` (kept to `clip`) combined with the
+/// selection by the `mode` param. `classical` runs when `Auto` can't use the model. Finding
+/// nothing leaves the selection as it was, as [`apply`] does.
+#[allow(clippy::too_many_arguments)]
+fn model_selection(
+    s: &mut Session,
+    p: &Value,
+    backend: crate::matting_cmds::Backend,
+    cmd: &'static str,
+    label: &str,
+    area: Rect,
+    clip: Option<Rect>,
+    classical: impl FnOnce(&dyn Sampler, &Document) -> Option<Region> + Send + 'static,
+) -> Result<Value> {
+    let all_layers = b(p, "sampleAllLayers", false);
+    let m = mode(p, "replace");
+    crate::jobs::edit_job(
+        s,
+        label,
+        move |doc, active, ctx| {
+            let found = with_doc_sampler(doc, *active, all_layers, |smp, d| {
+                crate::matting_cmds::find(backend, cmd, smp, area, clip, ctx, (0.0, 0.95), || Ok(classical(smp, d)))
+            })?;
+            let bbox = found.region.as_ref().map(|r| r.bbox);
+            if found.region.is_some() {
+                doc.selection = combine_region(doc.selection.as_ref(), found.region.as_ref(), m);
+            }
+            Ok((doc.selection.is_some(), bbox, found.backend, found.model_error))
+        },
+        |(selected, bbox, used, model_error)| {
+            json!({
+                "selected": selected,
+                "changed": bbox.is_some(),
+                "bounds": bbox.map(|r| [r.x0, r.y0, r.width() as i32, r.height() as i32]),
+                "backend": used,
+                "modelError": model_error,
+            })
+        },
+    )
 }
 
 fn focus_area(s: &mut Session, p: &Value) -> Result<Value> {
@@ -879,7 +931,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.object",
             "Object Selection",
             [],
-            r##"{"rect":[x,y,w,h] | "point":[x,y],"mode":"replace|add|subtract|intersect"="replace","sampleAllLayers":bool=false,"hardEdge":bool=true,"recordEmptyArea":bool=false} (point: the Object Finder's object under the point, as hovering previews it; hardEdge off: a softer rim, up to one pixel further out on the left and top and two on the right and bottom; recordEmptyArea: a rect where the sampled layer has no pixels answers changed: false and records an "Object Selection" History step that leaves the selection as it is instead of the error, as the tool's drag does)"##,
+            r##"{"rect":[x,y,w,h] | "point":[x,y],"mode":"replace|add|subtract|intersect"="replace","sampleAllLayers":bool=false,"backend":"auto|classical|model"="auto","hardEdge":bool=true,"recordEmptyArea":bool=false} (point: the Object Finder's object under the point, as hovering previews it; rect with auto: the neural model when its weights are installed; hardEdge off: a softer rim, up to one pixel further out on the left and top and two on the right and bottom, for the classical selection; recordEmptyArea: a rect where the sampled layer has no pixels answers changed: false and records an "Object Selection" History step that leaves the selection as it is instead of the error, as the tool's drag does)"##,
             has_doc,
             object_selection
         ),
@@ -887,7 +939,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "select.subject",
             "Subject",
             ["Select"],
-            r##"{"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace"} (samples the selected layer; the composite when no pixel layer is selected)"##,
+            r##"{"sampleAllLayers":bool=false,"mode":"replace|add|subtract|intersect"="replace","backend":"auto|classical|model"="auto"} (samples the selected layer; the composite when no pixel layer is selected; auto: the neural model when its weights are installed)"##,
             has_doc,
             select_subject
         ),

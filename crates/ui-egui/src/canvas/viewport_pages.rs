@@ -21,10 +21,7 @@ use photocraft_engine::display_color::CanvasDisplay;
 use photocraft_geom::Rect as DRect;
 
 use super::textures::texture_buffer;
-use craft::behavior::CanvasView;
-
-use super::display::{LiveProposal, display_doc_live};
-use super::{canvas_display, damage_since, effect_reach, texture_key, visible_doc_rect};
+use super::{ViewXform, canvas_display, damage_since, display_doc, effect_reach, texture_key, visible_doc_rect};
 use crate::PhotocraftApp;
 
 /// Document pixels per page side at the page's reduction.
@@ -535,6 +532,23 @@ impl Stream {
     pub fn resident(&self) -> usize {
         self.pages.len()
     }
+
+    /// Whether a page a window shows over document area `area` (anywhere: `None`) is dirty: it
+    /// still shows an earlier state until its replacement is uploaded. Not one whose render
+    /// failed: the CPU canvas draws the document instead until it is retried.
+    pub fn stale_over(&self, size: [u32; 2], area: Option<DRect>) -> bool {
+        self.views.values().flat_map(|(_, wanted)| wanted).any(|p| {
+            self.pages.get(p).is_some_and(|q| q.dirty)
+                && !self.failed.contains(&(*p, self.epoch(*p)))
+                && area.is_none_or(|a| !p.core(size).intersect(&a).is_empty())
+        })
+    }
+}
+
+/// Whether document `doc`'s (`size`) viewport pages still show an earlier state over `area`
+/// (anywhere: `None`) somewhere a window shows ([`Stream::stale_over`]).
+pub(crate) fn stale_over(app: &PhotocraftApp, doc: photocraft_doc::DocId, size: [u32; 2], area: Option<DRect>) -> bool {
+    app.streams.get(&doc).is_some_and(|s| s.stale_over(size, area))
 }
 
 /// How many stream updates a window's pages stay protected after its last frame.
@@ -607,7 +621,7 @@ fn render(
 
 /// Draw document `idx` from viewport pages when its texture set doesn't fit the GPU canvas
 /// budget: true when the view should paint [`stream_key`] with the GPU canvas.
-pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usize, view: &CanvasView, zoom: f32, live: LiveProposal<'_>) -> bool {
+pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usize, xf: &ViewXform, zoom: f32) -> bool {
     let Some(gpu) = app.gpu.clone() else { return false };
     if app.ui.view.pattern_preview || gpu.fault().is_some() {
         return false;
@@ -623,7 +637,7 @@ pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usize, vie
         return false;
     };
     let size = [size.width, size.height];
-    let (doc, raw_key) = display_doc_live(app, idx, live);
+    let (doc, raw_key) = display_doc(app, idx);
     // A size-changing preview draws as main does; a document that fits keeps its texture set.
     if [doc.size.width, doc.size.height] != size || gpu.fits_canvas(&doc) {
         if let Some(s) = app.streams.remove(&id) {
@@ -657,7 +671,7 @@ pub(super) fn show(app: &mut PhotocraftApp, ctx: &egui::Context, idx: usize, vie
             .and_then(|s| damage_since(app, idx, (s.revision, s.preview ^ display_key), (revision, raw_key), display_key, last_damage));
         app.streams.entry(id).or_default().invalidate(now, damage);
     }
-    let wanted = pages(size, visible_doc_rect(view), zoom, max_pages);
+    let wanted = pages(size, visible_doc_rect(xf), zoom, max_pages);
     if gpu.texture_info(id.0).is_some() {
         // Switching from the texture set: free it, the pages are budgeted against that memory.
         gpu.release_texture_set(id.0);
@@ -809,6 +823,28 @@ mod tests {
         // Ids differ across factors and positions.
         assert_ne!(page(1, 1, 0).id(), page(2, 1, 0).id());
         assert_ne!(page(1, 1, 0).id(), page(1, 0, 1).id());
+    }
+
+    /// A lifted Move drag waits for the canvas to show the document under it before drawing the
+    /// moving layers at the pointer: a dirty page a window shows over that area still shows them
+    /// where they were; a dirty page no window shows, or one elsewhere, doesn't count.
+    #[test]
+    fn a_dirty_page_in_view_shows_an_earlier_state() {
+        let (a, b, c) = (page(1, 0, 0), page(1, 1, 0), page(1, 4, 4));
+        let mut s = holding(&[a, b, c]);
+        s.view(7, &[a, b]);
+        let over_a = Some(DRect::new(10, 10, 20, 20));
+        assert!(!s.stale_over(SIZE, None), "all clean");
+        s.invalidate(id(2), Some(DRect::new(600, 10, 700, 20)));
+        assert!(s.pages[&b].dirty && !s.pages[&a].dirty);
+        assert!(s.stale_over(SIZE, None), "b, shown, is dirty");
+        assert!(!s.stale_over(SIZE, over_a), "not over a");
+        s.invalidate(id(3), Some(DRect::new(2100, 2100, 2200, 2200)));
+        assert!(s.pages[&c].dirty, "c is dirty");
+        s.uploaded(&done(b, s.epoch(b), true, 4), 100, true);
+        assert!(!s.stale_over(SIZE, None), "c is dirty but no window shows it");
+        s.invalidate(id(4), None);
+        assert!(s.stale_over(SIZE, over_a));
     }
 
     #[test]

@@ -40,3 +40,4 @@ mod pipelines;
 mod timing;
 mod uniform_limits;
 mod vector_mask;
+mod warmup;

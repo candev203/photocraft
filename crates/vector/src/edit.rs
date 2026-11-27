@@ -293,6 +293,45 @@ pub fn delete_anchor_allow_empty(path: &mut Path, [s, k]: [usize; 2]) -> Result<
     Ok(false)
 }
 
+/// Delete with anchors selected by Direct Selection, as Photoshop's Delete key: the anchors go with
+/// every segment touching them, so a closed subpath opens there and an open one splits into the
+/// runs of anchors left; a subpath whose anchors are all selected goes. Unlike
+/// [`delete_anchor`], the neighbours are not joined. Refused (unchanged) for an anchor that isn't
+/// there or when no anchor would be left (deleting the path is the caller's choice).
+pub fn delete_anchors(path: &mut Path, anchors: &[[usize; 2]]) -> Result<(), String> {
+    for &[s, k] in anchors {
+        path.subpaths.get(s).and_then(|sp| sp.knots.get(k)).ok_or_else(|| format!("no knot {k} in subpath {s}"))?;
+    }
+    let gone: std::collections::HashSet<[usize; 2]> = anchors.iter().copied().collect();
+    let mut left = Vec::new();
+    for (s, sp) in path.subpaths.iter().enumerate() {
+        let n = sp.knots.len();
+        let Some(first) = (0..n).position(|k| gone.contains(&[s, k])) else {
+            left.push(sp.clone());
+            continue;
+        };
+        // A closed subpath is read from just after a deleted anchor, so no run wraps around.
+        let start = if sp.closed { first.saturating_add(1) } else { 0 };
+        let mut run = Vec::new();
+        for i in 0..n {
+            let k = start.saturating_add(i) % n;
+            match sp.knots.get(k) {
+                Some(knot) if !gone.contains(&[s, k]) => run.push(*knot),
+                _ if !run.is_empty() => left.push(photocraft_doc::Subpath { closed: false, knots: std::mem::take(&mut run), op: sp.op }),
+                _ => {}
+            }
+        }
+        if !run.is_empty() {
+            left.push(photocraft_doc::Subpath { closed: false, knots: run, op: sp.op });
+        }
+    }
+    if left.is_empty() {
+        return Err("no anchor point would be left; delete the path instead".into());
+    }
+    path.subpaths = left;
+    Ok(())
+}
+
 /// ⌫ / Delete on a selected anchor: removes the knot and the two segments that meet at it, where
 /// Delete Anchor Point joins its neighbours. A closed subpath opens there and starts at the next
 /// anchor; an open subpath loses an end segment, or splits in two at an inner anchor. The other
@@ -771,6 +810,29 @@ mod tests {
         c.subpaths[0].knots[2].in_ctrl = Point::new(90.0, 20.0);
         delete_anchor(&mut c, [0, 1]).unwrap();
         assert_eq!(c.subpaths[0].segments(), vec![[Point::new(0.0, 50.0), Point::new(10.0, 20.0), Point::new(90.0, 20.0), Point::new(100.0, 50.0)]]);
+    }
+
+    #[test]
+    fn deleting_selected_anchors_opens_or_splits_the_path_there() {
+        let sq = || Path::new(vec![Subpath::polygon(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)])]);
+        // A closed square loses one corner: an open path round the other three, starting after it.
+        let mut p = sq();
+        delete_anchors(&mut p, &[[0, 1]]).unwrap();
+        assert_eq!(p, Path::new(vec![Subpath::polyline(&[(10.0, 10.0), (0.0, 10.0), (0.0, 0.0)])]));
+        // Two opposite corners: two lone anchors.
+        let mut p = sq();
+        delete_anchors(&mut p, &[[0, 0], [0, 2]]).unwrap();
+        assert_eq!(p, Path::new(vec![Subpath::polyline(&[(10.0, 0.0)]), Subpath::polyline(&[(0.0, 10.0)])]));
+        // An open path's middle anchor splits it; a fully selected subpath goes.
+        let mut p = Path::new(vec![Subpath::polyline(&[(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (15.0, 0.0)]), Subpath::polyline(&[(1.0, 1.0), (2.0, 2.0)])]);
+        delete_anchors(&mut p, &[[0, 1], [1, 0], [1, 1]]).unwrap();
+        assert_eq!(p, Path::new(vec![Subpath::polyline(&[(0.0, 0.0)]), Subpath::polyline(&[(10.0, 0.0), (15.0, 0.0)])]));
+        // Nothing left, or an anchor that isn't there: refused, unchanged.
+        for bad in [vec![[0, 0], [0, 1], [0, 2], [0, 3]], vec![[0, 4]], vec![[3, 0]]] {
+            let mut p = sq();
+            assert!(delete_anchors(&mut p, &bad).is_err(), "{bad:?}");
+            assert_eq!(p, sq());
+        }
     }
 
     #[test]

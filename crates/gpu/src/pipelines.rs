@@ -5,8 +5,11 @@
 //! On DX12 the shader compiler is FXC, which compiles one shader at a time; the ~30 pipelines
 //! took about 8 s on one core (#6419), and 3 to 7.5 s per test process on the Windows CI
 //! runners' software adapter (#15439). A compositor that draws one plain layer needs two or three.
+//! So the app's background build compiles [`FIRST`] and hands the compositor over, then warms up
+//! the rest ([`Pipelines::warm`]) while renders that still miss one draw on the CPU.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::consts::{MAP16, MAP32};
 use super::kit::SHADER;
@@ -14,6 +17,23 @@ use super::{Kernel, Unsupported, first_error};
 
 /// Why documents with layer effects can't use the GPU compositor on this device.
 pub(crate) const NO_EFFECT_MAPS: &str = "layer effects need float effect-map render targets, which this GPU lacks";
+
+/// Why a render was refused while the background build still compiles a pipeline it needs (see
+/// [`crate::Compositor::pipelines_ready`]); the caller draws that refresh on the CPU.
+pub const PIPELINES_WARMING: &str = "GPU compositor pipelines are still being built";
+
+/// The kernels plain layers draw with (pixels, text, shapes, masks, any blend mode one layer at a
+/// time, runs of Normal ones batched): built before the compositor is handed over, so a document
+/// without effects or adjustments draws on the GPU after five pipelines, about 1.5 s of FXC's 12
+/// on an NVIDIA T2000, instead of all of them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FIRST: [Kernel; 5] = [Kernel::LayerBatchNormal, Kernel::LayerBlend, Kernel::Content, Kernel::Blend, Kernel::Mask];
+
+/// The kernel the warm-up builds last unless a render asks for it: runs of plain layers with any
+/// blend mode drawn as one pass. Its shader holds every blend mode for several layers, and FXC
+/// takes about 4 of its 12 s on it, during which a kernel a document needs would wait.
+#[cfg(not(target_arch = "wasm32"))]
+const LAST: Kernel = Kernel::LayerBatch;
 
 /// Every pipeline of one compositor, shared by its siblings.
 ///
@@ -29,6 +49,11 @@ pub(crate) struct Pipelines {
     vertex: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     kernels: Vec<KernelPipelines>,
+    /// A background warm-up ([`Self::warm`]) is still building pipelines: a render needing one it
+    /// hasn't built is refused before it starts instead of compiling on the caller's thread.
+    warming: AtomicBool,
+    /// Kernels refused renders needed, built next by the warm-up.
+    wanted: Mutex<Vec<Kernel>>,
 }
 
 /// One kernel's pipelines, one per target format, built together.
@@ -62,7 +87,45 @@ impl Pipelines {
             bind_group_layouts: &[Some(bgl0), Some(bgl1)],
             immediate_size: 0,
         });
-        Self { module, vertex, layout, kernels }
+        Self { module, vertex, layout, kernels, warming: AtomicBool::new(false), wanted: Mutex::new(Vec::new()) }
+    }
+
+    fn kernel(&self, kernel: Kernel) -> Option<&KernelPipelines> {
+        self.kernels.iter().find(|k| k.kernel == kernel)
+    }
+
+    /// Whether `kernel`'s pipelines have been built (or failed to); a kernel without a pipeline
+    /// (clears, copies) always has.
+    pub(crate) fn built(&self, kernel: Kernel) -> bool {
+        self.kernel(kernel).is_none_or(|k| k.built.get().is_some())
+    }
+
+    /// Whether a background warm-up is still building pipelines.
+    pub(crate) fn warming(&self) -> bool {
+        self.warming.load(Ordering::Acquire)
+    }
+
+    /// A warm-up starts: renders that need a pipeline not built yet are refused until it ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_warming(&self) {
+        self.warming.store(true, Ordering::Release);
+    }
+
+    /// The warm-up ended (or was abandoned): every render may build what it needs again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn end_warming(&self) {
+        self.warming.store(false, Ordering::Release);
+        self.wanted.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    /// Ask the warm-up to build `kernels` before the others.
+    pub(crate) fn want(&self, kernels: &[Kernel]) {
+        let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+        for &k in kernels {
+            if !wanted.contains(&k) {
+                wanted.push(k);
+            }
+        }
     }
 
     /// The pipeline drawing `kernel` into `format`, built now if no draw needed it before. A
@@ -95,8 +158,14 @@ impl Pipelines {
     /// ([`Self::effect_maps`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn build_all(&self, device: &wgpu::Device, sequential: bool) -> Option<String> {
+        self.build_matching(device, sequential, |_| true)
+    }
+
+    /// [`Self::build_all`] for the kernels `select` picks only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn build_matching(&self, device: &wgpu::Device, sequential: bool, select: impl Fn(Kernel) -> bool) -> Option<String> {
         let _building = building();
-        let missing: Vec<&KernelPipelines> = self.kernels.iter().filter(|k| k.built.get().is_none()).collect();
+        let missing: Vec<&KernelPipelines> = self.kernels.iter().filter(|k| select(k.kernel) && k.built.get().is_none()).collect();
         let build = |k: &KernelPipelines| {
             k.built.get_or_init(|| self.build(device, k));
         };
@@ -105,6 +174,42 @@ impl Pipelines {
         } else {
             super::fx::par_map(missing, build);
         }
+        self.build_error()
+    }
+
+    /// Build every pipeline not built yet, one kernel at a time on this thread: the ones refused
+    /// renders asked for ([`Self::want`]) first, [`LAST`] last. Each kernel holds [`building`] on
+    /// its own, so a draw that needs a pipeline right now waits for one compile at most, not for
+    /// the rest. `progress` runs after each kernel. Ends the warm-up and returns what
+    /// [`Self::build_all`] would.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn warm(&self, device: &wgpu::Device, mut progress: impl FnMut()) -> Option<String> {
+        loop {
+            let next = {
+                let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+                let unbuilt = |k: &&KernelPipelines| k.built.get().is_none();
+                wanted
+                    .iter()
+                    .filter_map(|&w| self.kernel(w))
+                    .find(unbuilt)
+                    .or_else(|| self.kernels.iter().filter(|k| k.kernel != LAST).find(unbuilt))
+                    .or_else(|| self.kernel(LAST).filter(unbuilt))
+            };
+            let Some(k) = next else { break };
+            {
+                let _building = building();
+                k.built.get_or_init(|| self.build(device, k));
+            }
+            progress();
+        }
+        self.end_warming();
+        self.build_error()
+    }
+
+    /// The first error a built non-map pipeline raised. A failed effect-map pipeline is only
+    /// logged: it turns layer effects to the CPU compositor ([`Self::effect_maps`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_error(&self) -> Option<String> {
         let first_error = |maps: bool| {
             self.kernels.iter().filter(|k| k.kernel.is_map() == maps).flat_map(|k| k.built.get().into_iter().flatten()).find_map(|b| b.as_ref().err().cloned())
         };

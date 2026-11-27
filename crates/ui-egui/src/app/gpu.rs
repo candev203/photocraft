@@ -79,17 +79,32 @@ impl PhotocraftApp {
         }
     }
 
-    fn record_compositor_completion(&mut self) {
-        let Some(gpu) = self.gpu.clone() else { return };
-        let Some(result) = gpu.take_compositor_completion() else { return };
-        // A completed CPU redraw can leave a current texture and a temporary build reason.
-        // Recompute those documents on their next repaint, including any hidden documents.
+    /// Documents drawn on the CPU while the compositor was building keep that canvas until
+    /// something changes: recompute those `ready` accepts on their next repaint (hidden ones
+    /// too), so they draw on the GPU without waiting for an edit.
+    fn redraw_building_docs(&mut self, ready: impl Fn(&photocraft_doc::Document) -> bool) {
         for id in self.render_path.compositor_building_docs() {
-            if let Some(doc) = self.session.documents().iter().find(|st| st.doc.id.0 == id).map(|st| st.doc.id) {
+            if let Some(doc) = self.session.documents().iter().find(|st| st.doc.id.0 == id && ready(&st.doc)).map(|st| st.doc.id) {
                 crate::canvas::background_redraw::cancel(self, doc);
                 self.canvases.remove(&(doc, crate::canvas::GPU_OUTPUT));
             }
         }
+    }
+
+    /// The background build handed the compositor over or built another pipeline: move the
+    /// documents whose pipelines are all there to the GPU now, not at the end of the build.
+    fn record_compositor_progress(&mut self) {
+        let Some(gpu) = self.gpu.clone() else { return };
+        if gpu.take_compositor_progress() {
+            self.redraw_building_docs(|doc| gpu.compositor_ready_for(doc));
+        }
+    }
+
+    fn record_compositor_completion(&mut self) {
+        let Some(gpu) = self.gpu.clone() else { return };
+        let Some(result) = gpu.take_compositor_completion() else { return };
+        // A completed CPU redraw can leave a current texture and a temporary build reason.
+        self.redraw_building_docs(|_| true);
         let compiler = self.services.shader_compiler.as_deref().unwrap_or("");
         let key = gpu.compositor_memo_key(compiler);
         let mut memo = self.load_gpu_memo();
@@ -146,6 +161,7 @@ impl PhotocraftApp {
     /// the CPU canvas after a device loss and runs the started hook.
     pub fn check_gpu(&mut self, ctx: &egui::Context) {
         gpu_status::check(self, ctx);
+        self.record_compositor_progress();
         self.record_compositor_completion();
     }
 }

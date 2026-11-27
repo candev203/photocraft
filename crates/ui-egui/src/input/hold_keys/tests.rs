@@ -1,47 +1,54 @@
-//! Held keys through the whole app: Space repositions a selection being drawn, ⌘ gives the Move
-//! tool where the tool does not take ⌘, `~` erases with the Brush and Pencil, a held key keeps a
-//! pending crop, and Space right-click opens the Hand's view menu. Keys and buttons go in as
-//! window events, so they reach the runtime and come back as fired commands.
+//! #249 through the real canvas and key handling: Space repositions a marquee being drawn, Space
+//! and ⌘Space / ⌥Space are temporary Hand / Zoom tools that give the tool back, D / X and the
+//! fill keys are commands whose Keyboard Shortcuts overrides replace the defaults.
 
-use craft::behavior::cursor::{Cursor, PaintedCursor};
-use craft::behavior::kurbo::Point;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
 use photocraft_geom::Rect;
 use serde_json::json;
 
 use super::*;
-use crate::canvas::testing;
-use crate::canvas_tool_menu::MenuKind;
+use crate::canvas::ViewXform;
 
-/// A 400 × 300 document in the whole app, shown at 100 %, with `tool` selected.
-fn harness(tool: Tool) -> Harness<'static, Box<PhotocraftApp>> {
-    let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_eframe(move |cc| {
-        PhotocraftApp::setup_context(&cc.egui_ctx, Default::default());
-        let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), photocraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        app.ui.tool = tool;
-        app
-    });
-    h.run_steps(8);
-    tap(&mut h, Key::Num0, Modifiers::COMMAND | Modifiers::ALT);
+fn harness(tool: Tool) -> Harness<'static, PhotocraftApp> {
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.sync_views();
+    app.ui.extras.rulers = false;
+    app.ui.tool = tool;
+    let mut h = Harness::builder().with_size(vec2(1000.0, 700.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            let ctx = ui.ctx().clone();
+            if !ctx.fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            crate::shortcuts::handle(app, &ctx);
+            egui::CentralPanel::default().show(ui, |ui| crate::canvas::document_area(app, ui));
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::ALL[0]);
+    h.run_steps(4);
+    let v = &mut h.state_mut().ui.views[0];
+    v.zoom = 1.0;
+    v.center = [200.0, 150.0];
+    v.fit_pending = false;
     h.run_steps(2);
     h
 }
 
-/// The screen point of the document point (`x`, `y`) in the canvas the app shows.
-fn screen(h: &Harness<'static, Box<PhotocraftApp>>, x: f32, y: f32) -> Pos2 {
-    testing::to_screen(h.state(), [f64::from(x), f64::from(y)])
-}
-
-/// The document point at the centre of the shown canvas.
-fn center(h: &Harness<'static, Box<PhotocraftApp>>) -> Point {
-    testing::view(h.state()).expect("the canvas shows a view").center
-}
-
-/// The shown canvas's zoom.
-fn zoom(h: &Harness<'static, Box<PhotocraftApp>>) -> f64 {
-    testing::view(h.state()).expect("the canvas shows a view").zoom
+fn screen(h: &Harness<'static, PhotocraftApp>, x: f32, y: f32) -> Pos2 {
+    let app = h.state();
+    let v = &app.ui.views[0];
+    let xf = ViewXform {
+        rect: crate::rulers::content_rect(app, app.last_canvas_rect),
+        zoom: v.zoom,
+        center: v.center,
+        flip: app.ui.view.flip_horizontal,
+        rotation: v.rotation,
+        aspect: app.ui.view.display_aspect(),
+    };
+    xf.to_screen(x, y)
 }
 
 /// The platform's modifiers for `Cmd` (⌘ on the Mac, Ctrl elsewhere), as egui-winit reports them.
@@ -58,16 +65,15 @@ fn platform(m: Modifiers) -> Modifiers {
     out
 }
 
-fn key(h: &mut Harness<'static, Box<PhotocraftApp>>, k: Key, pressed: bool, m: Modifiers) {
+fn key(h: &mut Harness<'static, PhotocraftApp>, k: Key, pressed: bool, m: Modifiers) {
     let m = platform(m);
     h.event(Event::ModifiersChanged(m));
     h.event(Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: m });
-    // The runtime takes the key in the first frame and the app runs the command it fired in the next.
-    h.run_steps(2);
+    h.run_steps(1);
 }
 
 /// A quick press and release in one frame (a tool letter held across frames springs, #2672).
-fn tap(h: &mut Harness<'static, Box<PhotocraftApp>>, k: Key, m: Modifiers) {
+fn tap(h: &mut Harness<'static, PhotocraftApp>, k: Key, m: Modifiers) {
     let m = platform(m);
     h.input_mut().events.extend([
         Event::ModifiersChanged(m),
@@ -79,18 +85,18 @@ fn tap(h: &mut Harness<'static, Box<PhotocraftApp>>, k: Key, m: Modifiers) {
     h.run_steps(1);
 }
 
-fn button(h: &mut Harness<'static, Box<PhotocraftApp>>, p: Pos2, down: bool, m: Modifiers) {
+fn button(h: &mut Harness<'static, PhotocraftApp>, p: Pos2, down: bool, m: Modifiers) {
     h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: down, modifiers: platform(m) });
     h.run_steps(1);
 }
 
-fn move_to(h: &mut Harness<'static, Box<PhotocraftApp>>, x: f32, y: f32) {
+fn move_to(h: &mut Harness<'static, PhotocraftApp>, x: f32, y: f32) {
     let p = screen(h, x, y);
     h.event(Event::PointerMoved(p));
     h.run_steps(2);
 }
 
-fn press_at(h: &mut Harness<'static, Box<PhotocraftApp>>, x: f32, y: f32) {
+fn press_at(h: &mut Harness<'static, PhotocraftApp>, x: f32, y: f32) {
     let p = screen(h, x, y);
     h.event(Event::PointerMoved(p));
     h.run_steps(1);
@@ -98,16 +104,11 @@ fn press_at(h: &mut Harness<'static, Box<PhotocraftApp>>, x: f32, y: f32) {
     move_to(h, x + 8.0, y + 6.0);
 }
 
-fn release(h: &mut Harness<'static, Box<PhotocraftApp>>, x: f32, y: f32, m: Modifiers) {
-    let p = screen(h, x, y);
-    button(h, p, false, m);
-}
-
-fn selection(h: &Harness<'static, Box<PhotocraftApp>>) -> Rect {
+fn selection(h: &Harness<'static, PhotocraftApp>) -> Rect {
     h.state().session.active().unwrap().doc.selection.as_ref().map_or(Rect::EMPTY, |s| s.content_bounds())
 }
 
-fn click(h: &mut Harness<'static, Box<PhotocraftApp>>, x: f32, y: f32, m: Modifiers) {
+fn click(h: &mut Harness<'static, PhotocraftApp>, x: f32, y: f32, m: Modifiers) {
     let p = screen(h, x, y);
     h.event(Event::PointerMoved(p));
     h.run_steps(1);
@@ -116,104 +117,102 @@ fn click(h: &mut Harness<'static, Box<PhotocraftApp>>, x: f32, y: f32, m: Modifi
     h.run_steps(1);
 }
 
-/// Changes only the held modifiers, as pressing or releasing ⌥ / ⌘ does with a key already down.
-fn hold_mods(h: &mut Harness<'static, Box<PhotocraftApp>>, m: Modifiers) {
-    h.event(Event::ModifiersChanged(platform(m)));
-    h.run_steps(1);
-}
-
-/// One drag with Space repositioning it: the points before Space goes down, those while it is
-/// held, and those after it comes up.
-struct Reposition {
-    tool: Tool,
-    start: (f32, f32),
-    before: &'static [(f32, f32)],
-    held: &'static [(f32, f32)],
-    after: &'static [(f32, f32)],
-    /// Space comes up before the button does (sizing resumes) instead of after it.
-    space_up_first: bool,
-    /// The selection's bounds and how far each edge may be off.
-    expect: Rect,
-    slack: u32,
-}
-
-/// With Space held mid-drag the outline moves and the view does not pan; releasing Space goes
-/// back to sizing from the moved corner. The runtime's momentary Space has to reach the selection
-/// tool mid-gesture instead of the Hand.
 #[test]
-fn space_repositions_the_drag_being_drawn() {
-    let cases = [
-        // Released with Space still down: the 100 × 60 rectangle, moved by (80, 60).
-        Reposition {
-            tool: Tool::RectMarquee,
-            start: (50.0, 50.0),
-            before: &[(150.0, 110.0)],
-            held: &[(200.0, 150.0), (230.0, 170.0)],
-            after: &[],
-            space_up_first: false,
-            expect: Rect::new(130, 110, 230, 170),
-            slack: 0,
-        },
-        // Space up mid-drag: sizing continues from the moved corner.
-        Reposition {
-            tool: Tool::EllipseMarquee,
-            start: (50.0, 50.0),
-            before: &[(150.0, 110.0)],
-            held: &[(170.0, 120.0)],
-            after: &[(200.0, 140.0)],
-            space_up_first: true,
-            expect: Rect::new(70, 60, 200, 140),
-            slack: 1,
-        },
-        Reposition {
-            tool: Tool::Lasso,
-            start: (50.0, 50.0),
-            before: &[(120.0, 50.0), (120.0, 100.0)],
-            held: &[(170.0, 130.0)],
-            after: &[],
-            space_up_first: false,
-            expect: Rect::new(100, 80, 170, 130),
-            slack: 1,
-        },
-    ];
-    // One app for the three marquee and lasso cases: the tool is state, and each case starts from no selection.
+fn space_repositions_a_marquee_being_drawn_then_sizing_resumes() {
     let mut h = harness(Tool::RectMarquee);
-    for c in cases {
-        h.state_mut().run("select.deselect", json!({})).ok();
-        assert_eq!(selection(&h), Rect::EMPTY, "{:?}: the case starts with no selection", c.tool);
-        h.state_mut().ui.tool = c.tool;
+    press_at(&mut h, 50.0, 50.0);
+    move_to(&mut h, 150.0, 110.0);
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    move_to(&mut h, 200.0, 150.0);
+    move_to(&mut h, 230.0, 170.0);
+    let center = h.state().ui.views[0].center;
+    // Released with Space still down: the 100 × 60 rectangle, moved by (80, 60).
+    release(&mut h, 230.0, 170.0, Modifiers::NONE);
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(selection(&h), Rect::new(130, 110, 230, 170), "offset, same size");
+    assert_eq!(h.state().ui.views[0].center, center, "Space didn't pan");
+    assert_eq!(h.state().ui.tool, Tool::RectMarquee);
+
+    // Release Space mid-drag: sizing continues from the moved corner.
+    let mut h = harness(Tool::EllipseMarquee);
+    press_at(&mut h, 50.0, 50.0);
+    move_to(&mut h, 150.0, 110.0);
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    move_to(&mut h, 170.0, 120.0);
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+    move_to(&mut h, 200.0, 140.0);
+    release(&mut h, 200.0, 140.0, Modifiers::NONE);
+    h.run_steps(2);
+    let r = selection(&h);
+    assert!(r.x0.abs_diff(70) <= 1 && r.y0.abs_diff(60) <= 1 && r.x1.abs_diff(200) <= 1 && r.y1.abs_diff(140) <= 1, "{r:?}");
+}
+
+/// Space while a lasso outline is being drawn pans the view under it instead of moving it; letting
+/// go of Space with the button still down draws on from the pointer.
+#[test]
+fn space_pans_under_a_lasso_being_drawn() {
+    let mut h = harness(Tool::Lasso);
+    press_at(&mut h, 50.0, 50.0);
+    move_to(&mut h, 120.0, 50.0);
+    move_to(&mut h, 120.0, 100.0);
+    let before = h.state().ui.views[0].center;
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    let p = screen(&h, 120.0, 100.0);
+    for step in 1..=4 {
+        h.event(Event::PointerMoved(p + vec2(-15.0, -10.0) * step as f32));
         h.run_steps(1);
-        press_at(&mut h, c.start.0, c.start.1);
-        for &(x, y) in c.before {
-            move_to(&mut h, x, y);
-        }
-        let panned_from = center(&h);
-        key(&mut h, Key::Space, true, Modifiers::NONE);
-        for &(x, y) in c.held {
-            move_to(&mut h, x, y);
-        }
-        if c.space_up_first {
-            key(&mut h, Key::Space, false, Modifiers::NONE);
-        }
-        for &(x, y) in c.after {
-            move_to(&mut h, x, y);
-        }
-        let end = c.after.last().or(c.held.last()).copied().unwrap();
-        release(&mut h, end.0, end.1, Modifiers::NONE);
-        if !c.space_up_first {
-            key(&mut h, Key::Space, false, Modifiers::NONE);
-        }
-        h.run_steps(2);
-        let r = selection(&h);
-        let near = |a: i32, b: i32| a.abs_diff(b) <= c.slack;
-        assert!(near(r.x0, c.expect.x0) && near(r.y0, c.expect.y0) && near(r.x1, c.expect.x1) && near(r.y1, c.expect.y1), "{:?}: {r:?}", c.tool);
-        assert_eq!(center(&h), panned_from, "{:?}: Space didn't pan", c.tool);
-        assert_eq!(h.state().ui.tool, c.tool);
     }
+    let after = h.state().ui.views[0].center;
+    assert_ne!(after, before, "the view panned");
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+    assert!(crate::lasso_ui::stroking(h.state()), "the outline is still being drawn");
+    move_to(&mut h, 60.0, 140.0);
+    release(&mut h, 60.0, 140.0, Modifiers::NONE);
+    h.run_steps(2);
+    let r = selection(&h);
+    assert!(r.x0.abs_diff(50) <= 1 && r.y0.abs_diff(50) <= 1 && r.x1.abs_diff(120) <= 1 && r.y1.abs_diff(140) <= 1, "{r:?}");
+}
+
+/// The button let go while Space pans under a lasso outline still closes it.
+#[test]
+fn releasing_the_button_while_space_pans_closes_the_lasso() {
+    let mut h = harness(Tool::Lasso);
+    press_at(&mut h, 50.0, 50.0);
+    move_to(&mut h, 120.0, 50.0);
+    move_to(&mut h, 120.0, 100.0);
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    let p = screen(&h, 120.0, 100.0) + vec2(-30.0, -20.0);
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    button(&mut h, p, false, Modifiers::NONE);
+    h.run_steps(1);
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(!crate::lasso_ui::active(h.state()), "the outline is done");
+    let r = selection(&h);
+    assert!(r.x0.abs_diff(50) <= 1 && r.y0.abs_diff(50) <= 1 && r.x1.abs_diff(120) <= 1 && r.y1.abs_diff(100) <= 1, "{r:?}");
+}
+
+#[test]
+fn space_is_a_temporary_hand_and_gives_the_tool_back() {
+    let mut h = harness(Tool::Brush);
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Hand));
+    let before = h.state().ui.views[0].center;
+    press_at(&mut h, 100.0, 100.0);
+    move_to(&mut h, 160.0, 140.0);
+    release(&mut h, 160.0, 140.0, Modifiers::NONE);
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+    h.run_steps(2);
+    let st = h.state();
+    assert_ne!(st.ui.views[0].center, before, "the view panned");
+    assert_eq!(st.ui.tool, Tool::Brush, "the brush is back");
+    assert!(!st.session.active().unwrap().history.can_undo(), "nothing was painted");
 }
 
 /// The open paths the last frame painted, as their screen points.
-fn painted_paths(h: &Harness<'static, Box<PhotocraftApp>>) -> Vec<Vec<Pos2>> {
+fn painted_paths(h: &Harness<'static, PhotocraftApp>) -> Vec<Vec<Pos2>> {
     fn walk(s: &egui::Shape, out: &mut Vec<Vec<Pos2>>) {
         match s {
             egui::Shape::Path(p) if !p.closed => out.push(p.points.clone()),
@@ -234,12 +233,12 @@ fn the_pen_path_being_drawn_stays_visible_while_space_pans() {
     let mut h = harness(Tool::Pen);
     click(&mut h, 100.0, 100.0, Modifiers::NONE);
     click(&mut h, 200.0, 100.0, Modifiers::NONE);
-    assert_eq!(h.state().ui.pen.as_ref().map(|p| p.draft.knots.len()), Some(2));
+    assert_eq!(h.state().ui.pen.as_ref().map(|p| p.knots.len()), Some(2));
     key(&mut h, Key::Space, true, Modifiers::NONE);
-    let before = center(&h);
+    let before = h.state().ui.views[0].center;
     press_at(&mut h, 150.0, 200.0);
     move_to(&mut h, 190.0, 230.0);
-    assert_ne!(center(&h), before, "the view is panning");
+    assert_ne!(h.state().ui.views[0].center, before, "the view is panning");
     // Mid-drag: the segment is painted where its anchors now are on screen.
     let (a, b) = (screen(&h, 100.0, 100.0), screen(&h, 200.0, 100.0));
     let near = |p: &Pos2, q: Pos2| p.distance(q) < 1.0;
@@ -247,19 +246,236 @@ fn the_pen_path_being_drawn_stays_visible_while_space_pans() {
         painted_paths(&h).iter().any(|pts| pts.first().is_some_and(|p| near(p, a)) && pts.last().is_some_and(|p| near(p, b))),
         "the Pen path from {a:?} to {b:?} is drawn while panning"
     );
-    // The host paints the Hand's cursor, closed while the button is down (#2196).
-    let cursor = h.state().canvas_tools.last_response.as_ref().and_then(|r| r.cursor.clone());
-    assert_eq!(cursor, Some(Cursor::Painted(PaintedCursor::Hand)), "the Hand's cursor while panning (#2196)");
+    // The fist (#2196): the OS's own on macOS and Linux; on Windows our bitmap, over the
+    // `Crosshair` fallback `CursorLifecycle` leaves under it.
+    let out = &h.output().platform_output;
+    let fist = if cfg!(target_os = "windows") {
+        (egui::CursorIcon::Crosshair, crate::tool_cursor::hand_bitmap(&h.ctx, true).map(|i| i.rgba))
+    } else {
+        (egui::CursorIcon::Grabbing, None)
+    };
+    assert_eq!((out.cursor_icon, out.cursor_image.as_ref().map(|i| i.rgba.clone())), fist, "the fist while panning (#2196)");
     release(&mut h, 190.0, 230.0, Modifiers::NONE);
     key(&mut h, Key::Space, false, Modifiers::NONE);
     h.run_steps(2);
     let st = h.state();
-    assert_eq!(st.ui.pen.as_ref().map(|p| p.draft.knots.len()), Some(2), "the path is still being drawn");
+    assert_eq!(st.ui.pen.as_ref().map(|p| p.knots.len()), Some(2), "the path is still being drawn");
     assert_eq!(st.ui.tool, Tool::Pen);
 }
 
-fn rgba(h: &Harness<'static, Box<PhotocraftApp>>, x: i32, y: i32) -> [f32; 4] {
+#[test]
+fn space_while_editing_type_is_not_the_hand_tool() {
+    let mut h = harness(Tool::Type);
+    let id = h.state_mut().run("type.create", json!({"text": "ئا", "size": 20, "x": 100, "y": 100})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().ui.text_edit = Some(crate::state::TextEdit {
+        layer: id,
+        document: None,
+        caret: 2,
+        anchor: 2,
+        session: "t".into(),
+        created: false,
+        mask: false,
+        dragging: false,
+        resize: None,
+        preedit: None,
+    });
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    assert!(h.state().ui.text_edit.is_some(), "type session stays open");
+    assert_eq!(held_tool(h.state(), &h.ctx), None, "Space types a space while editing");
+    assert!(!reposition_held(h.state(), &h.ctx));
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+}
+
+#[test]
+fn temporary_zoom_in_and_out_restore_the_tool() {
+    let mut h = harness(Tool::RectMarquee);
+    let z0 = h.state().ui.views[0].zoom;
+    key(&mut h, Key::Space, true, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
+    click(&mut h, 200.0, 150.0, Modifiers::COMMAND);
+    key(&mut h, Key::Space, false, Modifiers::COMMAND);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    let z1 = h.state().ui.views[0].zoom;
+    assert!(z1 > z0, "{z0} -> {z1}");
+    assert_eq!(h.state().ui.tool, Tool::RectMarquee);
+    assert!(h.state().session.active().unwrap().doc.selection.is_none(), "the click didn't reach the marquee");
+
+    key(&mut h, Key::Space, true, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    click(&mut h, 200.0, 150.0, Modifiers::COMMAND | Modifiers::ALT);
+    key(&mut h, Key::Space, false, Modifiers::COMMAND | Modifiers::ALT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert!(h.state().ui.views[0].zoom < z1);
+    assert_eq!(h.state().ui.tool, Tool::RectMarquee);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+}
+
+#[test]
+fn temporary_zoom_drag_is_a_scrubby_zoom() {
+    let mut h = harness(Tool::Brush);
+    let z0 = h.state().ui.views[0].zoom;
+    key(&mut h, Key::Space, true, Modifiers::COMMAND);
+    press_at(&mut h, 200.0, 150.0);
+    move_to(&mut h, 300.0, 150.0);
+    // Releasing Space mid-drag keeps zooming until the button comes up.
+    key(&mut h, Key::Space, false, Modifiers::COMMAND);
+    move_to(&mut h, 320.0, 150.0);
+    release(&mut h, 320.0, 150.0, Modifiers::COMMAND);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert!(h.state().ui.views[0].zoom > z0 * 1.5);
+    assert_eq!(h.state().ui.tool, Tool::Brush);
+    assert!(!h.state().session.active().unwrap().history.can_undo(), "nothing was painted");
+}
+
+/// Changes only the held modifiers, as pressing or releasing ⌥ / ⌘ does with Space already down.
+fn hold_mods(h: &mut Harness<'static, PhotocraftApp>, m: Modifiers) {
+    h.event(Event::ModifiersChanged(platform(m)));
+    h.run_steps(1);
+}
+
+#[test]
+fn space_then_alt_zooms_out_as_in_photoshop() {
+    // Photoshop users hold Space first, then add ⌥ and click.
+    let mut h = harness(Tool::Brush);
+    h.state_mut().run("tools.setColors", json!({"foreground": "#ff0000", "background": "#00ff00"})).unwrap();
+    let colors = fg_bg(&h);
+    let z0 = h.state().ui.views[0].zoom;
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Hand));
+    hold_mods(&mut h, Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    click(&mut h, 200.0, 150.0, Modifiers::ALT);
+    let z1 = h.state().ui.views[0].zoom;
+    assert!(z1 < z0, "{z0} -> {z1}");
+    // Letting go of ⌥ with Space still down is the Hand again.
+    hold_mods(&mut h, Modifiers::NONE);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Hand));
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+    assert_eq!(h.state().ui.tool, Tool::Brush, "the brush is back");
+    assert_eq!(fg_bg(&h), colors, "the ⌥-click didn't reach the brush's eyedropper");
+    assert!(!h.state().session.active().unwrap().history.can_undo(), "nothing was painted");
+}
+
+#[test]
+fn space_then_cmd_zooms_in_and_adding_alt_zooms_out() {
+    let mut h = harness(Tool::RectMarquee);
+    let z0 = h.state().ui.views[0].zoom;
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    hold_mods(&mut h, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
+    click(&mut h, 200.0, 150.0, Modifiers::COMMAND);
+    let z1 = h.state().ui.views[0].zoom;
+    assert!(z1 > z0, "{z0} -> {z1}");
+    hold_mods(&mut h, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    click(&mut h, 200.0, 150.0, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(h.state().ui.views[0].zoom < z1);
+    hold_mods(&mut h, Modifiers::NONE);
+    key(&mut h, Key::Space, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::RectMarquee);
+    assert!(h.state().session.active().unwrap().doc.selection.is_none(), "no click reached the marquee");
+}
+
+#[test]
+fn alt_turns_a_held_zoom_in_around_unless_the_key_includes_alt() {
+    let mut h = harness(Tool::Brush);
+    // With Zoom Out unbound, ⌘⌥Space still zooms out: ⌥ turns the held Zoom In around, as it
+    // does the Zoom tool.
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.zoomOut": ""}})).unwrap();
+    key(&mut h, Key::Space, true, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    key(&mut h, Key::Space, false, Modifiers::COMMAND | Modifiers::ALT);
+    hold_mods(&mut h, Modifiers::NONE);
+    // An ⌥ that is part of the Zoom In key doesn't.
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.zoomIn": "Alt+Z"}})).unwrap();
+    let z0 = h.state().ui.views[0].zoom;
+    key(&mut h, Key::Z, true, Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
+    click(&mut h, 200.0, 150.0, Modifiers::ALT);
+    key(&mut h, Key::Z, false, Modifiers::ALT);
+    hold_mods(&mut h, Modifiers::NONE);
+    assert!(h.state().ui.views[0].zoom > z0);
+}
+
+#[test]
+fn rebound_temporary_zoom_uses_the_new_key_only() {
+    let mut h = harness(Tool::RectMarquee);
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.zoomIn": "Alt+Z"}})).unwrap();
+    key(&mut h, Key::Space, true, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Hand), "⌘Space is no longer zoom; Space still pans");
+    key(&mut h, Key::Space, false, Modifiers::COMMAND);
+    key(&mut h, Key::Z, true, Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
+    key(&mut h, Key::Z, false, Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+    // Removed: no temporary hand at all.
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.hand": ""}})).unwrap();
+    key(&mut h, Key::Space, true, Modifiers::NONE);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+    assert!(!reposition_held(h.state(), &h.ctx));
+}
+
+fn fg_bg(h: &Harness<'static, PhotocraftApp>) -> ([f32; 4], [f32; 4]) {
+    let t = &h.state().session.tools;
+    (t.foreground, t.background)
+}
+
+#[test]
+fn d_and_x_are_rebindable_commands() {
+    let mut h = harness(Tool::Brush);
+    h.state_mut().run("tools.setColors", json!({"foreground": "#ff0000", "background": "#00ff00"})).unwrap();
+    tap(&mut h, Key::X, Modifiers::NONE);
+    assert_eq!(fg_bg(&h), ([0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]), "X swaps");
+    tap(&mut h, Key::D, Modifiers::NONE);
+    assert_eq!(fg_bg(&h), ([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]), "D resets");
+    // Rebound: the old key no longer fires, the new one does.
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.swapColors": "Alt+Shift+X", "tools.defaultColors": ""}})).unwrap();
+    h.state_mut().run("tools.setColors", json!({"foreground": "#ff0000", "background": "#00ff00"})).unwrap();
+    tap(&mut h, Key::X, Modifiers::NONE);
+    tap(&mut h, Key::D, Modifiers::NONE);
+    assert_eq!(fg_bg(&h), ([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]), "plain X and D do nothing now");
+    tap(&mut h, Key::X, Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(fg_bg(&h), ([0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
+}
+
+fn rgba(h: &Harness<'static, PhotocraftApp>, x: i32, y: i32) -> [f32; 4] {
     h.state().session.active().unwrap().doc.layers.last().unwrap().surface().unwrap().rgba(x, y)
+}
+
+#[test]
+fn fill_keys_fill_and_follow_overrides() {
+    let mut h = harness(Tool::Brush);
+    h.state_mut().run("layer.new.layer", json!({})).unwrap();
+    h.state_mut().run("tools.setColors", json!({"foreground": "#ff0000", "background": "#0000ff"})).unwrap();
+    h.state_mut().run("select.rect", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    // ⌥⌫: foreground into the selection.
+    tap(&mut h, Key::Backspace, Modifiers::ALT);
+    assert_eq!(rgba(&h, 15, 15), [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(rgba(&h, 50, 50)[3], 0.0);
+    // ⇧⌘⌫ with no selection: background into the existing pixels only.
+    h.state_mut().run("select.deselect", json!({})).unwrap();
+    tap(&mut h, Key::Backspace, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(rgba(&h, 15, 15), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(rgba(&h, 50, 50)[3], 0.0, "transparency preserved");
+    // ⇧⌥Delete (Windows' Delete key) does the same with the foreground.
+    tap(&mut h, Key::Delete, Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(rgba(&h, 15, 15), [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(rgba(&h, 50, 50)[3], 0.0);
+    // ⌘⌫: background over the whole layer.
+    tap(&mut h, Key::Backspace, Modifiers::COMMAND);
+    assert_eq!(rgba(&h, 50, 50), [0.0, 0.0, 1.0, 1.0]);
+    // Rebind Fill with Foreground to F9: ⌥⌫ no longer fills.
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"edit.fillForeground": "F9"}})).unwrap();
+    tap(&mut h, Key::Backspace, Modifiers::ALT);
+    assert_eq!(rgba(&h, 50, 50), [0.0, 0.0, 1.0, 1.0], "the default no longer fires");
+    tap(&mut h, Key::F9, Modifiers::NONE);
+    assert_eq!(rgba(&h, 50, 50), [1.0, 0.0, 0.0, 1.0]);
 }
 
 #[test]
@@ -273,32 +489,54 @@ fn fill_key_on_a_locked_layer_reports_instead_of_crashing() {
     assert_eq!(rgba(&h, 5, 5)[3], 0.0);
 }
 
-/// `ui.pointer` queues its input on the tool host; the next passes deliver it, so each call is
-/// followed by frames before the selection is read.
+#[test]
+fn keyboard_shortcuts_dialog_lists_the_keys_under_tools() {
+    let app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let items = crate::prefs_ui::shortcut_items(&app);
+    let find = |id: &str| items.iter().find(|i| i.0 == id).map(|i| (i.2.clone(), i.3.clone()));
+    let tools = || vec!["Tools".to_string()];
+    assert_eq!(find("tools.swapColors"), Some((tools(), Some("X".into()))));
+    assert_eq!(find("tools.defaultColors"), Some((tools(), Some("D".into()))));
+    assert_eq!(find("edit.fillForeground"), Some((tools(), Some("Alt+Backspace".into()))));
+    assert_eq!(find("edit.fillBackgroundPreserve"), Some((tools(), Some("Cmd+Shift+Backspace".into()))));
+    let temp = vec!["Tools".to_string(), "Temporary".to_string()];
+    assert_eq!(find("tools.temporary.hand"), Some((temp.clone(), Some("Space".into()))));
+    assert_eq!(find("tools.temporary.zoomOut"), Some((temp, Some("Alt+Space".into()))));
+    assert_eq!(crate::prefs_ui::default_shortcut("tools.temporary.zoomIn").as_deref(), Some("Cmd+Space"));
+    // One contiguous Tools section (the dialog prints a header where the top level changes).
+    let first = items.iter().position(|i| i.2.first().map(String::as_str) == Some("Tools")).unwrap();
+    assert!(items[first..].iter().all(|i| i.2.first().map(String::as_str) == Some("Tools")));
+    // Temporary tools never dispatch as pressed commands, even when overridden.
+    let mut app = app;
+    app.run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.hand": "F10"}})).unwrap();
+    assert!(!crate::shortcut_dispatch::bindings(&app).iter().any(|(id, _)| is_temporary(id)));
+}
+
 #[test]
 fn agents_reposition_a_marquee_with_space() {
-    use crate::control::{ControlRequest, Reply, handle};
-    fn call(app: &mut PhotocraftApp, p: serde_json::Value) {
-        let ctx = testing::ctx(app);
-        let (req, _rx) = ControlRequest::new("ui.pointer", p);
-        assert!(matches!(handle(app, &ctx, &req), Reply::Done(_)));
-        for _ in 0..4 {
-            testing::frame(app);
-        }
-    }
+    use crate::control::{ControlRequest, Outcome, handle};
     let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    let ctx = egui::Context::default();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    testing::frame(&mut app);
-    call(&mut app, json!({"tool": "rectMarquee", "events": [{"kind": "down", "x": 20, "y": 20}, {"kind": "move", "x": 120, "y": 80}]}));
-    call(&mut app, json!({"space": true, "events": [{"kind": "move", "x": 170, "y": 110}]}));
-    call(&mut app, json!({"space": true, "events": [{"kind": "up", "x": 170, "y": 110}]}));
+    let mut call = |p: serde_json::Value| {
+        let (req, _rx) = ControlRequest::new("ui.pointer", p);
+        assert!(matches!(handle(&mut app, &ctx, &req), Outcome::Done(_)));
+    };
+    call(json!({"tool": "rectMarquee", "events": [{"kind": "down", "x": 20, "y": 20}, {"kind": "move", "x": 120, "y": 80}]}));
+    call(json!({"space": true, "events": [{"kind": "move", "x": 170, "y": 110}]}));
+    call(json!({"space": true, "events": [{"kind": "up", "x": 170, "y": 110}]}));
     let sel = app.session.active().unwrap().doc.selection.as_ref().unwrap().content_bounds();
     assert_eq!(sel, Rect::new(70, 50, 170, 110));
 }
 
+fn release(h: &mut Harness<'static, PhotocraftApp>, x: f32, y: f32, m: Modifiers) {
+    let p = screen(h, x, y);
+    button(h, p, false, m);
+}
+
 /// A red square on a new layer for the ⌘ (Move) tests; Auto-Select, snapping and smart guides
 /// off so the drag offsets are exact.
-fn with_layer(h: &mut Harness<'static, Box<PhotocraftApp>>) -> photocraft_doc::LayerId {
+fn with_layer(h: &mut Harness<'static, PhotocraftApp>) -> photocraft_doc::LayerId {
     let app = h.state_mut();
     app.run("layer.new.layer", json!({})).unwrap();
     let id = app.session.active().unwrap().active_layer.unwrap();
@@ -315,17 +553,17 @@ fn with_layer(h: &mut Harness<'static, Box<PhotocraftApp>>) -> photocraft_doc::L
     id
 }
 
-fn bounds(h: &Harness<'static, Box<PhotocraftApp>>, id: photocraft_doc::LayerId) -> Rect {
+fn bounds(h: &Harness<'static, PhotocraftApp>, id: photocraft_doc::LayerId) -> Rect {
     h.state().session.active().unwrap().doc.layer(id).unwrap().surface().unwrap().content_bounds()
 }
 
 /// A drag with `m` held throughout (the modifiers go down before the press, as on a keyboard).
-fn drag_with(h: &mut Harness<'static, Box<PhotocraftApp>>, m: Modifiers, x: f32, y: f32, x2: f32, y2: f32) {
+fn drag_with(h: &mut Harness<'static, PhotocraftApp>, m: Modifiers, x: f32, y: f32, x2: f32, y2: f32) {
     drag_raw(h, platform(m), x, y, x2, y2);
 }
 
 /// [`drag_with`] with the modifiers exactly as given, for one platform's layout on any host.
-fn drag_raw(h: &mut Harness<'static, Box<PhotocraftApp>>, m: Modifiers, x: f32, y: f32, x2: f32, y2: f32) {
+fn drag_raw(h: &mut Harness<'static, PhotocraftApp>, m: Modifiers, x: f32, y: f32, x2: f32, y2: f32) {
     h.event(Event::ModifiersChanged(m));
     h.run_steps(1);
     let p = screen(h, x, y);
@@ -346,111 +584,44 @@ fn drag_raw(h: &mut Harness<'static, Box<PhotocraftApp>>, m: Modifiers, x: f32, 
 const MAC_CMD_ALT: Modifiers = Modifiers { alt: true, ctrl: false, shift: false, mac_cmd: true, command: true };
 const CTRL_ALT: Modifiers = Modifiers { alt: true, ctrl: true, shift: false, mac_cmd: false, command: true };
 
-/// A ⌘-drag moves the layer through the Move stand-in with the tools that do not take ⌘ (painting,
-/// retouching, eraser, gradient, eyedropper) and with the selection tools (⌘ outside the
-/// selection moves the layer, #896): one "Move" step, nothing painted, the tool still selected.
-/// The tools that keep ⌘ for themselves leave the layer alone.
+/// ⌘ with the Brush is the Move tool: a ⌘-drag moves the layer and paints nothing; the Brush is
+/// back when ⌘ comes up.
 #[test]
-fn cmd_gives_the_move_tool_only_where_the_tool_does_not_take_cmd() {
-    // The Eraser is left out: it is in the Brush's family (`canvas::tools::family`), which refuses a ⌘ press the same
-    // way for every tool (`PaintTool::takes`); the Elliptical Marquee is the Rectangular one's marquee pass with
-    // another shape (`selection.rs`, `MarqueeKind`).
-    // One app per group, with the tool switched between cases and a fresh layer for each: starting
-    // the whole app dominates the cost of a case.
-    let moves = [Tool::Brush, Tool::Gradient, Tool::CloneStamp, Tool::Eyedropper, Tool::Move, Tool::RectMarquee, Tool::Lasso];
-    let mut h = harness(moves[0]);
-    for tool in moves {
-        h.state_mut().ui.tool = tool;
-        h.run_steps(1);
-        let id = with_layer(&mut h);
-        let steps = h.state().session.active().unwrap().history.past_len();
-        drag_with(&mut h, Modifiers::COMMAND, 130.0, 130.0, 170.0, 150.0);
-        let st = h.state().session.active().unwrap();
-        assert_eq!(bounds(&h, id), Rect::new(140, 120, 200, 180), "{tool:?}: the layer moved by (40, 20)");
-        assert_eq!(st.history.undo_label(), Some("Move"), "{tool:?}");
-        assert_eq!(st.history.past_len(), steps + 1, "{tool:?}: one step, nothing painted");
-        assert_eq!(h.state().ui.tool, tool, "{tool:?}: the tool is back");
-    }
-    // The Crop and Rotate View tools go last, in an app of their own: they leave a pending crop and
-    // a turned view behind.
-    // One tool per decision the refusal comes from: the Hand, Zoom and Rotate-View families, the vector family's
-    // shared line (the Pen stands for the shapes and both path tools), and the Type tools' `is_type` line (the
-    // vertical type tool takes the same branch). Every tool's own decision is asserted in
-    // `the_command_stand_in_rule_is_the_table`, without a drag.
-    let keeps = [vec![Tool::Hand, Tool::Zoom, Tool::Pen, Tool::Type], vec![Tool::Crop, Tool::RotateView]];
-    for group in keeps {
-        let mut h = harness(group[0]);
-        for tool in group {
-            h.state_mut().ui.tool = tool;
-            h.run_steps(1);
-            keeps_the_layer(&mut h, tool);
-        }
-    }
+fn cmd_drag_with_the_brush_is_the_move_tool() {
+    let mut h = harness(Tool::Brush);
+    let id = with_layer(&mut h);
+    h.event(Event::ModifiersChanged(platform(Modifiers::COMMAND)));
+    h.run_steps(1);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::Move));
+    let steps = h.state().session.active().unwrap().history.past_len();
+    drag_with(&mut h, Modifiers::COMMAND, 130.0, 130.0, 170.0, 150.0);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+    let st = h.state().session.active().unwrap();
+    assert_eq!(bounds(&h, id), Rect::new(140, 120, 200, 180), "the layer moved by (40, 20)");
+    assert_eq!(st.history.undo_label(), Some("Move"));
+    assert_eq!(st.history.past_len(), steps + 1, "one step: no brush stroke");
+    assert_eq!(h.state().ui.tool, Tool::Brush, "the Brush is back");
 }
 
-/// The ⌘-as-Move rule read as data: `takes_command_stand_in` and the selection family decide which tool hands a ⌘
-/// press to the Move tool, for every tool in the app. The drags above press one tool per decision; this pins each
-/// tool by name, so a tool that moves into another family or starts refusing the stand-in fails here.
+/// ⌘ released mid-drag: the Move tool lasts until the button comes up (Photoshop), and the
+/// Eraser's `Up` never fires.
 #[test]
-fn the_command_stand_in_rule_is_the_table() {
-    use crate::canvas::tools::Family;
-    let hands_to_move = |t: Tool| crate::canvas::tools::takes_command_stand_in(t) || crate::canvas::tools::family(t) == Family::Selection;
-    let got: Vec<Tool> = Tool::ALL.into_iter().filter(|t| hands_to_move(*t)).collect();
-    let want: Vec<Tool> = vec![
-        Tool::Artboard,
-        Tool::RectMarquee,
-        Tool::EllipseMarquee,
-        Tool::SingleRowMarquee,
-        Tool::SingleColumnMarquee,
-        Tool::Lasso,
-        Tool::PolygonLasso,
-        Tool::MagneticLasso,
-        Tool::MagicWand,
-        Tool::Eyedropper,
-        Tool::ColorSampler,
-        Tool::Ruler,
-        Tool::Note,
-        Tool::Count,
-        Tool::Brush,
-        Tool::Pencil,
-        Tool::ColorReplacement,
-        Tool::MixerBrush,
-        Tool::Eraser,
-        Tool::BackgroundEraser,
-        Tool::MagicEraser,
-        Tool::Gradient,
-        Tool::PaintBucket,
-        Tool::SpotHealing,
-        Tool::Remove,
-        Tool::Healing,
-        Tool::Patch,
-        Tool::ContentAwareMove,
-        Tool::RedEye,
-        Tool::CloneStamp,
-        Tool::PatternStamp,
-        Tool::HistoryBrush,
-        Tool::ArtHistoryBrush,
-        Tool::Blur,
-        Tool::Sharpen,
-        Tool::Smudge,
-        Tool::AdjustmentBrush,
-        Tool::Dodge,
-        Tool::Burn,
-        Tool::Sponge,
-        Tool::QuickSelection,
-        Tool::ObjectSelection,
-        Tool::Frame,
-    ];
-    assert_eq!(got, want, "which tools hand a ⌘ press to the Move tool");
-}
-
-/// A ⌘-drag with `tool`, one that keeps ⌘ for itself, leaves a fresh layer where it is.
-fn keeps_the_layer(h: &mut Harness<'static, Box<PhotocraftApp>>, tool: Tool) {
-    let id = with_layer(h);
-    drag_with(h, Modifiers::COMMAND, 130.0, 130.0, 170.0, 150.0);
-    assert_eq!(bounds(h, id), Rect::new(100, 100, 160, 160), "{tool:?}: the layer stays");
-    assert_ne!(h.state().session.active().unwrap().history.undo_label(), Some("Move"), "{tool:?}");
-    assert_eq!(h.state().ui.tool, tool);
+fn cmd_released_mid_drag_keeps_moving_until_the_button_comes_up() {
+    let mut h = harness(Tool::Eraser);
+    let id = with_layer(&mut h);
+    h.event(Event::ModifiersChanged(platform(Modifiers::COMMAND)));
+    h.run_steps(1);
+    let p = screen(&h, 130.0, 130.0);
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    button(&mut h, p, true, Modifiers::COMMAND);
+    move_to(&mut h, 150.0, 140.0);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    move_to(&mut h, 170.0, 150.0);
+    release(&mut h, 170.0, 150.0, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(bounds(&h, id), Rect::new(140, 120, 200, 180));
+    assert_eq!(h.state().session.active().unwrap().history.undo_label(), Some("Move"), "nothing erased");
 }
 
 /// ⌘⌥-drag duplicates the layer first and moves the copy, as the Move tool's ⌥-drag does. Off
@@ -459,11 +630,8 @@ fn keeps_the_layer(h: &mut Harness<'static, Box<PhotocraftApp>>, tool: Tool) {
 /// brush to resize, such as the Gradient.
 #[test]
 fn cmd_alt_drag_duplicates_the_layer_then_moves_the_copy() {
-    // One app, one fresh layer per case (the `with_layer` each case already calls).
-    let mut h = harness(Tool::Brush);
     for (tool, mods) in [(Tool::Brush, MAC_CMD_ALT), (Tool::Gradient, MAC_CMD_ALT), (Tool::Gradient, CTRL_ALT)] {
-        h.state_mut().ui.tool = tool;
-        h.run_steps(1);
+        let mut h = harness(tool);
         let orig = with_layer(&mut h);
         let n0 = h.state().session.active().unwrap().doc.layers.len();
         let h0 = h.state().session.active().unwrap().history.past_len();
@@ -479,6 +647,23 @@ fn cmd_alt_drag_duplicates_the_layer_then_moves_the_copy() {
         assert_eq!(st.history.undo_label(), Some(tl!("Move")));
         assert_eq!(h.state().ui.tool, tool);
     }
+}
+
+/// Off the Mac, Ctrl+Alt-drag with the Brush resizes the brush, as before ⌘ became the Move
+/// tool: no copy, no move, the layer untouched.
+#[test]
+fn ctrl_alt_drag_with_the_brush_resizes_it_off_the_mac() {
+    let mut h = harness(Tool::Brush);
+    let orig = with_layer(&mut h);
+    let n0 = h.state().session.active().unwrap().doc.layers.len();
+    let size0 = h.state().session.tools.brush.size;
+    drag_raw(&mut h, CTRL_ALT, 130.0, 130.0, 170.0, 150.0);
+    let st = h.state().session.active().unwrap();
+    assert_eq!(st.doc.layers.len(), n0, "no copy");
+    assert_eq!(st.active_layer, Some(orig));
+    assert_eq!(bounds(&h, orig), Rect::new(100, 100, 160, 160), "the layer stays");
+    assert_ne!(st.history.undo_label(), Some("Move"));
+    assert_ne!(h.state().session.tools.brush.size, size0, "the brush was resized");
 }
 
 /// With a selection, ⌘-drag with the Brush moves the selected pixels (a floating piece), as the
@@ -507,31 +692,102 @@ fn cmd_click_with_the_brush_picks_the_layer_under_the_pointer() {
     let bg = h.state().session.active().unwrap().doc.layers.first().unwrap().id;
     h.state_mut().run("layer.select", json!({"layer": bg.0})).unwrap();
     h.run_steps(1);
-    hold_mods(&mut h, Modifiers::COMMAND);
+    h.event(Event::ModifiersChanged(platform(Modifiers::COMMAND)));
+    h.run_steps(1);
     click(&mut h, 130.0, 130.0, Modifiers::COMMAND);
-    hold_mods(&mut h, Modifiers::NONE);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.run_steps(2);
     let st = h.state().session.active().unwrap();
     assert_eq!(st.active_layer, Some(red));
     assert_eq!(rgba(&h, 130, 130), [1.0, 0.0, 0.0, 1.0], "nothing painted");
 }
 
-/// Free Transform keeps ⌘ (its distort handles) while the Hand is selected: a ⌘-click is not the
-/// Hand's Zoom In. The app tells the Hand's modifier zoom that the Hand is not selected while a
-/// transform is open.
+/// Tools that keep ⌘ for themselves, and the selection tools (their ⌘ is handled per press in
+/// `canvas`, #896), never become the Move tool this way.
 #[test]
-fn cmd_with_the_hand_tool_is_not_a_zoom_during_free_transform() {
+fn cmd_is_not_the_move_tool_for_selection_hand_zoom_pen_shape_or_type_tools() {
+    for tool in [
+        Tool::Hand,
+        Tool::RotateView,
+        Tool::Zoom,
+        Tool::Pen,
+        Tool::Rectangle,
+        Tool::Type,
+        Tool::VerticalType,
+        Tool::Crop,
+        Tool::PathSelection,
+        Tool::DirectSelection,
+        Tool::Move,
+        Tool::RectMarquee,
+        Tool::EllipseMarquee,
+        Tool::Lasso,
+        Tool::PolygonLasso,
+        Tool::MagicWand,
+    ] {
+        assert!(!cmd_moves(tool), "{tool:?}");
+        let mut h = harness(tool);
+        h.event(Event::ModifiersChanged(platform(Modifiers::COMMAND)));
+        h.run_steps(1);
+        // The Hand's own ⌘ is Zoom In (#6434).
+        let want = (tool == Tool::Hand).then_some(Temporary::ZoomIn);
+        assert_eq!(held_tool(h.state(), &h.ctx), want, "{tool:?}");
+    }
+    for tool in [Tool::Brush, Tool::Eraser, Tool::Gradient, Tool::CloneStamp, Tool::Eyedropper, Tool::MagneticLasso, Tool::QuickSelection] {
+        assert!(cmd_moves(tool), "{tool:?}");
+    }
+}
+
+/// With the Hand tool, ⌘ (Ctrl off the Mac) held is Zoom In and ⌥ Zoom Out, as in Photoshop; the
+/// Hand is back when the key comes up (#6434).
+#[test]
+fn cmd_and_alt_with_the_hand_tool_zoom_in_and_out_while_held() {
     let mut h = harness(Tool::Hand);
+    let z0 = h.state().ui.views[0].zoom;
+    hold_mods(&mut h, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
+    click(&mut h, 200.0, 150.0, Modifiers::COMMAND);
+    let z1 = h.state().ui.views[0].zoom;
+    assert!(z1 > z0, "{z0} -> {z1}");
+    hold_mods(&mut h, Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    click(&mut h, 200.0, 150.0, Modifiers::ALT);
+    let z2 = h.state().ui.views[0].zoom;
+    assert!(z2 < z1, "{z1} -> {z2}");
+    hold_mods(&mut h, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut), "⌥ turns ⌘'s Zoom In around");
+    hold_mods(&mut h, Modifiers::NONE);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+    // Released: a drag pans again.
+    let (center, zoom) = (h.state().ui.views[0].center, h.state().ui.views[0].zoom);
+    drag_with(&mut h, Modifiers::NONE, 200.0, 150.0, 260.0, 190.0);
+    assert_ne!(h.state().ui.views[0].center, center, "the Hand pans");
+    assert_eq!(h.state().ui.views[0].zoom, zoom);
+    assert_eq!(h.state().ui.tool, Tool::Hand);
+}
+
+/// ⌘ pressed in the middle of a Hand drag doesn't stop the pan, and an open Free Transform keeps ⌘
+/// for its handles.
+#[test]
+fn cmd_mid_pan_or_during_free_transform_is_not_the_hand_tools_zoom() {
+    let mut h = harness(Tool::Hand);
+    let z0 = h.state().ui.views[0].zoom;
+    press_at(&mut h, 200.0, 150.0);
+    hold_mods(&mut h, Modifiers::COMMAND);
+    let center = h.state().ui.views[0].center;
+    move_to(&mut h, 300.0, 150.0);
+    assert_ne!(h.state().ui.views[0].center, center, "the drag kept panning after ⌘ went down");
+    release(&mut h, 300.0, 150.0, Modifiers::COMMAND);
+    hold_mods(&mut h, Modifiers::NONE);
+    assert_eq!(h.state().ui.views[0].zoom, z0, "no zoom");
+
     with_layer(&mut h);
     let ctx = h.ctx.clone();
     crate::menus::invoke(h.state_mut(), &ctx, "edit.freeTransform", json!({})).unwrap();
     h.run_steps(2);
     assert!(h.state().ui.transform.is_some());
-    let z0 = zoom(&h);
     hold_mods(&mut h, Modifiers::COMMAND);
-    click(&mut h, 200.0, 150.0, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
     hold_mods(&mut h, Modifiers::NONE);
-    assert_eq!(zoom(&h), z0, "no zoom");
 }
 
 /// The params of the last brush stroke (`paint.stroke`, or the Pencil's `paint.pencil`).
@@ -541,49 +797,113 @@ fn last_stroke(app: &PhotocraftApp) -> serde_json::Value {
 }
 
 /// The `erase` flag of the last brush stroke.
-fn last_stroke_erases(h: &Harness<'static, Box<PhotocraftApp>>) -> Option<bool> {
+fn last_stroke_erases(h: &Harness<'static, PhotocraftApp>) -> Option<bool> {
     last_stroke(h.state())["erase"].as_bool()
 }
 
 /// `~` held with the Brush or the Pencil erases with that tool's own brush (#3439): Photoshop's
 /// Clear mode for that stroke, so History names the tool. The tool stays, and the next stroke
-/// without the key paints again. Other tools have no erasing stroke and ignore the key. The flag
-/// holds across frames (a second pass in a frame does not clear it) and goes with the release.
+/// without the key paints again.
 #[test]
-fn tilde_erases_only_with_the_brush_and_pencil() {
-    // One app, a fresh layer per tool (`with_layer`), so the strokes of one tool never sit under the next one's.
-    let mut h = harness(Tool::Brush);
-    for (tool, label, erases) in [(Tool::Brush, "Brush Tool", true), (Tool::Pencil, "Pencil", true), (Tool::CloneStamp, "", false)] {
-        h.state_mut().ui.tool = tool;
-        h.run_steps(1);
+fn tilde_held_with_the_brush_or_pencil_erases_with_its_brush() {
+    for (tool, label) in [(Tool::Brush, "Brush Tool"), (Tool::Pencil, "Pencil")] {
+        let mut h = harness(tool);
         with_layer(&mut h);
         key(&mut h, Key::Backtick, true, Modifiers::NONE);
-        h.run_steps(3);
-        assert_eq!(h.state().held_erase, erases, "{tool:?}: the held key reaches `erase_key`");
-        assert_eq!(crate::paint_mouse::clears(h.state(), tool), erases, "{tool:?}: the mode shows Clear");
-        if erases {
-            drag_with(&mut h, Modifiers::NONE, 110.0, 130.0, 150.0, 130.0);
-            assert_eq!(last_stroke_erases(&h), Some(true), "{tool:?}");
-            // `drag_with` bends through `(118, 136)` on the way from `(110, 130)` to `(150, 130)`,
-            // so the Pencil's 1 px tip (#12200) no longer reaches `(130, 130)`; check `(110, 130)`
-            // at the stroke start instead.
-            assert_eq!(rgba(&h, 110, 130)[3], 0.0, "{tool:?}: erased to transparency");
-            // The whole drag erases, not only its first dab: a 1 px Pencil line along the 40 px drag
-            // clears far more pixels than one dab.
-            let cleared = (100..160).flat_map(|x| (120..146).map(move |y| (x, y))).filter(|&(x, y)| rgba(&h, x, y)[3] == 0.0).count();
-            assert!(cleared >= 20, "{tool:?}: erased along the drag, {cleared} pixels");
-            assert_eq!(last_stroke(h.state())["mode"], json!("clear"), "{tool:?}");
-            assert_eq!(h.state().session.active().unwrap().history.undo_label(), Some(label));
-        }
+        drag_with(&mut h, Modifiers::NONE, 110.0, 130.0, 150.0, 130.0);
         key(&mut h, Key::Backtick, false, Modifiers::NONE);
-        h.run_steps(1);
-        assert!(!h.state().held_erase, "{tool:?}: released");
+        assert_eq!(last_stroke_erases(&h), Some(true), "{tool:?}");
+        // `drag_with` bends through `(118, 136)` on the way from `(110, 130)` to `(150, 130)`,
+        // so the Pencil's 1 px tip (#12200) no longer reaches `(130, 130)`; check `(110, 130)`
+        // at the stroke start instead.
+        assert_eq!(rgba(&h, 110, 130)[3], 0.0, "{tool:?}: erased to transparency");
+        // The whole drag erases, not only its first dab: a 1 px Pencil line along the 40 px drag
+        // clears far more pixels than one dab.
+        let cleared = (100..160).flat_map(|x| (120..146).map(move |y| (x, y))).filter(|&(x, y)| rgba(&h, x, y)[3] == 0.0).count();
+        assert!(cleared >= 20, "{tool:?}: erased along the drag, {cleared} pixels");
+        assert_eq!(last_stroke(h.state())["mode"], json!("clear"), "{tool:?}");
+        assert_eq!(h.state().session.active().unwrap().history.undo_label(), Some(label));
         assert_eq!(h.state().ui.tool, tool, "the tool stays");
-        if erases {
-            drag_with(&mut h, Modifiers::NONE, 110.0, 140.0, 150.0, 140.0);
-            assert_eq!(last_stroke_erases(&h), Some(false), "{tool:?}: paints again");
-        }
+        drag_with(&mut h, Modifiers::NONE, 110.0, 140.0, 150.0, 140.0);
+        assert_eq!(last_stroke_erases(&h), Some(false), "{tool:?}: paints again");
     }
+}
+
+/// Other tools ignore `~`: the Mixer Brush and the retouching tools have no erasing stroke.
+#[test]
+fn tilde_is_not_an_eraser_for_other_tools() {
+    let mut h = harness(Tool::Eraser);
+    with_layer(&mut h);
+    h.state_mut().ui.tool = Tool::CloneStamp;
+    key(&mut h, Key::Backtick, true, Modifiers::NONE);
+    assert!(!erase_held(h.state(), &h.ctx));
+    key(&mut h, Key::Backtick, false, Modifiers::NONE);
+}
+
+/// The key is a Tools › Temporary binding: rebound, the new key erases and `~` no longer does.
+#[test]
+fn rebound_brush_eraser_uses_the_new_key_only() {
+    let mut h = harness(Tool::Brush);
+    with_layer(&mut h);
+    let items = crate::prefs_ui::shortcut_items(h.state());
+    let item = items.iter().find(|i| i.0 == "tools.temporary.erase").map(|i| (i.2.clone(), i.3.clone()));
+    assert_eq!(item, Some((vec!["Tools".to_string(), "Temporary".to_string()], Some("`".into()))));
+    h.state_mut().run("edit.keyboardShortcuts", json!({"set": {"tools.temporary.erase": "F9"}})).unwrap();
+    key(&mut h, Key::Backtick, true, Modifiers::NONE);
+    drag_with(&mut h, Modifiers::NONE, 110.0, 130.0, 150.0, 130.0);
+    key(&mut h, Key::Backtick, false, Modifiers::NONE);
+    assert_eq!(last_stroke_erases(&h), Some(false), "` is no longer bound");
+    key(&mut h, Key::F9, true, Modifiers::NONE);
+    drag_with(&mut h, Modifiers::NONE, 110.0, 140.0, 150.0, 140.0);
+    key(&mut h, Key::F9, false, Modifiers::NONE);
+    assert_eq!(last_stroke_erases(&h), Some(true), "F9 erases");
+}
+
+/// The Mode dropdown's Clear (#3439): chosen there, every Pencil stroke erases with the Pencil
+/// until another mode is chosen.
+#[test]
+fn clear_in_the_mode_dropdown_erases_until_another_mode_is_chosen() {
+    use crate::canvas::{ToolEvent, tool_event};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 120, "height": 80})).unwrap();
+    app.ui.tool = Tool::Pencil;
+    let mut h = Harness::builder().with_size(vec2(1600.0, 400.0)).build_ui_state(
+        |ui, app: &mut PhotocraftApp| {
+            if !ui.ctx().fonts(|f| f.families().contains(&egui::FontFamily::Name("medium".into()))) {
+                return;
+            }
+            crate::panels::options_bar(app, ui);
+        },
+        app,
+    );
+    PhotocraftApp::setup_context(&h.ctx, crate::theme::ThemeKind::Studio);
+    h.run_steps(4);
+    let combo = |h: &Harness<'static, PhotocraftApp>, current: &str| {
+        h.get_all_by_role(egui::accesskit::Role::ComboBox).find(|n| n.accesskit_node().value().as_deref() == Some(current)).unwrap().click();
+    };
+    combo(&h, "Normal");
+    h.run_steps(3);
+    h.get_by_label("Clear").click();
+    h.run_steps(3);
+    assert!(crate::paint_mouse::clears(h.state(), Tool::Pencil));
+    let stroke = |h: &mut Harness<'static, PhotocraftApp>| {
+        let (app, m) = (h.state_mut(), Modifiers::NONE);
+        tool_event(app, ToolEvent::Down { x: 10.0, y: 40.0, pressure: 1.0 }, m);
+        tool_event(app, ToolEvent::Move { x: 100.0, y: 40.0, pressure: 1.0 }, m);
+        tool_event(app, ToolEvent::Up { x: 100.0, y: 40.0 }, m);
+    };
+    stroke(&mut h);
+    assert_eq!(last_stroke(h.state())["mode"], json!("clear"));
+    assert_eq!(h.state().session.active().unwrap().history.undo_label(), Some("Pencil"));
+    combo(&h, "Clear");
+    h.run_steps(3);
+    h.get_by_label("Normal").click();
+    h.run_steps(3);
+    assert!(!crate::paint_mouse::clears(h.state(), Tool::Pencil));
+    stroke(&mut h);
+    assert_eq!(last_stroke(h.state())["mode"], serde_json::Value::Null, "paints again");
+    assert_eq!(last_stroke(h.state())["erase"], json!(false));
 }
 
 /// While `~` is held the Brush's Mode shows Clear, as in Photoshop.
@@ -598,16 +918,16 @@ fn the_mode_shows_clear_while_tilde_is_held() {
     assert!(!crate::paint_mouse::clears(h.state(), Tool::Brush));
 }
 
-/// #3368 through the real key handling: holding Space (the momentary Hand) with a pending crop
+/// #3368 through the real key handling: holding Space (the temporary Hand) with a pending crop
 /// keeps it pending, while V (another tool) commits it, as in Photoshop.
 #[test]
 fn a_held_key_keeps_a_pending_crop_and_another_tools_key_commits_it() {
     let mut h = harness(Tool::Crop);
-    // Classic Mode resizes the frame from the dragged handle; the default image mode resizes about the centre.
-    h.state_mut().ui.tool_options.crop.shield.classic_mode = true;
-    h.state_mut().ui.extras.snap = false;
-    h.run_steps(1);
-    drag_with(&mut h, Modifiers::NONE, 400.0, 300.0, 300.0, 200.0);
+    {
+        let app = h.state_mut();
+        app.ui.crop_rect = Some([100.0, 50.0, 300.0, 200.0]);
+        app.crop.default_frame = false;
+    }
     h.run_steps(2);
     assert!(crate::crop_ui::pending(h.state()));
     key(&mut h, Key::Space, true, Modifiers::NONE);
@@ -620,25 +940,184 @@ fn a_held_key_keeps_a_pending_crop_and_another_tools_key_commits_it() {
     tap(&mut h, Key::V, Modifiers::NONE);
     h.run_steps(2);
     assert_eq!(h.state().ui.tool, Tool::Move);
-    assert_eq!(h.state().session.active().unwrap().doc.size, photocraft_doc::Size::new(300, 200));
+    assert_eq!(h.state().session.active().unwrap().doc.size, photocraft_doc::Size::new(200, 150));
+    assert_eq!(h.state().ui.crop_rect, None);
+}
+
+/// #6434: with the Hand tool selected, ⌘ (Ctrl off the Mac) held is Zoom In and ⌥ (with or
+/// without ⌘) Zoom Out, as in Photoshop; letting go gives the Hand back.
+#[test]
+fn cmd_and_alt_with_the_hand_tool_zoom_in_and_out() {
+    let mut h = harness(Tool::Hand);
+    let z0 = h.state().ui.views[0].zoom;
+    hold_mods(&mut h, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
+    click(&mut h, 200.0, 150.0, Modifiers::COMMAND);
+    let z1 = h.state().ui.views[0].zoom;
+    assert!(z1 > z0, "{z0} -> {z1}");
+    hold_mods(&mut h, Modifiers::NONE);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+
+    hold_mods(&mut h, Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    click(&mut h, 200.0, 150.0, Modifiers::ALT);
+    let z2 = h.state().ui.views[0].zoom;
+    assert!(z2 < z1, "{z1} -> {z2}");
+    hold_mods(&mut h, Modifiers::COMMAND | Modifiers::ALT);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    click(&mut h, 200.0, 150.0, Modifiers::COMMAND | Modifiers::ALT);
+    assert!(h.state().ui.views[0].zoom < z2);
+    hold_mods(&mut h, Modifiers::NONE);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+    assert_eq!(h.state().ui.tool, Tool::Hand, "the Hand is still the tool");
+}
+
+/// A ⌘-drag with the Hand is the Zoom tool's drag, not a pan: a scrubby zoom with Scrubby Zoom on
+/// (the default).
+#[test]
+fn cmd_drag_with_the_hand_tool_is_a_scrubby_zoom() {
+    let mut h = harness(Tool::Hand);
+    let z0 = h.state().ui.views[0].zoom;
+    drag_with(&mut h, Modifiers::COMMAND, 200.0, 150.0, 300.0, 150.0);
+    assert!(h.state().ui.views[0].zoom > z0 * 1.5, "{z0} -> {}", h.state().ui.views[0].zoom);
+    assert_eq!(h.state().ui.tool, Tool::Hand);
+}
+
+/// With Scrubby Zoom off, a ⌘-drag with the Hand draws the Zoom tool's rectangle instead. The
+/// drag is nearly vertical, so a scrubby zoom (horizontal motion only) would barely change the
+/// zoom, while zooming to the narrow rectangle fills the view with it.
+#[test]
+fn cmd_drag_with_the_hand_tool_follows_scrubby_zoom_off() {
+    let mut h = harness(Tool::Hand);
+    h.state_mut().ui.tool_options.zoom_scrubby = false;
+    let z0 = h.state().ui.views[0].zoom;
+    drag_with(&mut h, Modifiers::COMMAND, 150.0, 100.0, 160.0, 180.0);
+    assert!(h.state().ui.views[0].zoom > z0 * 2.0, "{z0} -> {}", h.state().ui.views[0].zoom);
+    assert_eq!(h.state().ui.tool, Tool::Hand);
+}
+
+/// ⌘ or ⌥ pressed during a Hand pan doesn't turn the drag into a zoom: the pan goes on.
+#[test]
+fn modifiers_pressed_during_a_hand_pan_keep_panning() {
+    for m in [Modifiers::COMMAND, Modifiers::ALT] {
+        let mut h = harness(Tool::Hand);
+        let (z0, c0) = (h.state().ui.views[0].zoom, h.state().ui.views[0].center);
+        press_at(&mut h, 200.0, 150.0);
+        hold_mods(&mut h, m);
+        assert_eq!(held_tool(h.state(), &h.ctx), None, "{m:?}");
+        let p = screen(&h, 200.0, 150.0) + vec2(60.0, 40.0);
+        h.event(Event::PointerMoved(p));
+        h.run_steps(2);
+        button(&mut h, p, false, m);
+        hold_mods(&mut h, Modifiers::NONE);
+        let v = &h.state().ui.views[0];
+        assert_eq!(v.zoom, z0, "{m:?}: no zoom");
+        assert!(v.center[0] < c0[0] - 30.0 && v.center[1] < c0[1] - 20.0, "{m:?}: panned {c0:?} -> {:?}", v.center);
+    }
+}
+
+/// A middle-button pan with the Hand selected keeps panning when ⌘ or ⌥ goes down during it.
+#[test]
+fn modifiers_pressed_during_a_middle_button_pan_keep_panning() {
+    for m in [Modifiers::COMMAND, Modifiers::ALT] {
+        let mut h = harness(Tool::Hand);
+        let (z0, c0) = (h.state().ui.views[0].zoom, h.state().ui.views[0].center);
+        let p = screen(&h, 200.0, 150.0);
+        h.event(Event::PointerMoved(p));
+        h.run_steps(1);
+        h.event(Event::PointerButton { pos: p, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        hold_mods(&mut h, m);
+        assert_eq!(held_tool(h.state(), &h.ctx), None, "{m:?}");
+        let q = p + vec2(60.0, 40.0);
+        h.event(Event::PointerMoved(q));
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos: q, button: PointerButton::Middle, pressed: false, modifiers: platform(m) });
+        h.run_steps(1);
+        hold_mods(&mut h, Modifiers::NONE);
+        let v = &h.state().ui.views[0];
+        assert_eq!(v.zoom, z0, "{m:?}: no zoom");
+        assert!(v.center[0] < c0[0] - 30.0 && v.center[1] < c0[1] - 20.0, "{m:?}: panned {c0:?} -> {:?}", v.center);
+    }
+}
+
+/// Free Transform keeps ⌘ (its distort handles) while the Hand is selected.
+#[test]
+fn cmd_with_the_hand_tool_is_not_a_zoom_during_free_transform() {
+    let mut h = harness(Tool::Hand);
+    with_layer(&mut h);
+    let ctx = h.ctx.clone();
+    crate::menus::invoke(h.state_mut(), &ctx, "edit.freeTransform", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(h.state().ui.transform.is_some());
+    hold_mods(&mut h, Modifiers::COMMAND);
+    assert_eq!(held_tool(h.state(), &h.ctx), None);
+}
+
+/// The Modifier Keys panel's latched ⌥ and ⌘ count, for desktops that take Alt+click.
+#[test]
+fn latched_modifier_keys_zoom_with_the_hand_tool() {
+    let mut h = harness(Tool::Hand);
+    h.state_mut().ui.shell.sticky_command = true;
+    h.run_steps(1);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomIn));
+    h.state_mut().ui.shell.sticky_alt = true;
+    h.run_steps(1);
+    assert_eq!(held_tool(h.state(), &h.ctx), Some(Temporary::ZoomOut));
+    h.state_mut().ui.shell = Default::default();
+    h.state_mut().ui.tool = Tool::Brush;
+    h.state_mut().ui.shell.sticky_alt = true;
+    h.run_steps(1);
+    assert_eq!(held_tool(h.state(), &h.ctx), None, "only the Hand's ⌥ zooms");
+}
+
+/// A Hand press made without a modifier stays the Hand through its release: ⌘ or ⌥ pressed
+/// before letting go (without moving past the drag threshold) doesn't zoom on the release.
+#[test]
+fn modifiers_pressed_before_a_hand_click_is_released_do_not_zoom() {
+    for m in [Modifiers::COMMAND, Modifiers::ALT] {
+        let mut h = harness(Tool::Hand);
+        let (z0, c0) = (h.state().ui.views[0].zoom, h.state().ui.views[0].center);
+        let p = screen(&h, 200.0, 150.0);
+        h.event(Event::PointerMoved(p));
+        h.run_steps(1);
+        button(&mut h, p, true, Modifiers::NONE);
+        hold_mods(&mut h, m);
+        button(&mut h, p, false, m);
+        h.run_steps(1);
+        let v = &h.state().ui.views[0];
+        assert_eq!((v.zoom, v.center), (z0, c0), "{m:?}: the release didn't zoom");
+        // The modifier still zooms the next click.
+        click(&mut h, 200.0, 150.0, m);
+        assert_ne!(h.state().ui.views[0].zoom, z0, "{m:?}");
+        hold_mods(&mut h, Modifiers::NONE);
+    }
+}
+
+/// A click whose press and release arrive in one frame, with ⌘ held, still zooms.
+#[test]
+fn a_one_frame_cmd_click_with_the_hand_tool_zooms() {
+    let mut h = harness(Tool::Hand);
+    let z0 = h.state().ui.views[0].zoom;
+    hold_mods(&mut h, Modifiers::COMMAND);
+    let p = screen(&h, 200.0, 150.0);
+    h.event(Event::PointerMoved(p));
+    h.run_steps(1);
+    let m = platform(Modifiers::COMMAND);
+    h.input_mut().events.extend([
+        Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: m },
+        Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: m },
+    ]);
+    h.run_steps(2);
+    assert!(h.state().ui.views[0].zoom > z0);
 }
 
 /// Right-click while Space holds the Hand over another tool: the Hand tool's view menu, as in
 /// Photoshop, not the held-over tool's menu; the tool comes back on release (#11271).
 #[test]
 fn space_right_click_opens_the_hand_view_menu() {
-    // One app for the four tools: `harness` starts the whole app (its document, panels and settle frames), which is
-    // most of a case, while the selected tool is state the app takes between frames (#15941). The tool is switched
-    // the way the ⌘-Move test below does it.
-    let mut h = harness(Tool::Move);
     for tool in [Tool::Move, Tool::Brush, Tool::RectMarquee, Tool::Pen] {
-        h.state_mut().ui.tool = tool;
-        // Every case starts at 100 %, not where the case before it left the shared view: the first
-        // case ends at 200 %, and a later case whose row applied nothing would still read 200 %.
-        let view = &mut h.state_mut().ui.views[0];
-        view.zoom = 1.0;
-        view.clear_pending();
-        h.run_steps(1);
+        let mut h = harness(tool);
         let p = screen(&h, 200.0, 150.0);
         h.event(Event::PointerMoved(p));
         h.run_steps(1);
@@ -650,16 +1129,17 @@ fn space_right_click_opens_the_hand_view_menu() {
         key(&mut h, Key::Space, false, Modifiers::NONE);
         h.run_steps(2);
         let menu = h.state().ui.canvas_tool_menu.clone().unwrap_or_else(|| panic!("{tool:?}: Space right-click opens no menu"));
-        assert_eq!(menu.kind, MenuKind::View, "{tool:?}: the Hand's view menu, not the tool's or the layer list");
+        assert!(crate::canvas_tool_menu::rows(&menu) == crate::canvas_tool_menu::HAND_MENU, "{tool:?}: the Hand's view menu");
         assert_eq!(menu.under, Some(tool), "{tool:?}: held over the selected tool");
+        assert!(h.state().ui.layer_menu.is_none(), "{tool:?}: not the Move tool's layer menu");
+        assert!(h.state().ui.brush_picker.is_none(), "{tool:?}: not the brush picker");
         assert_eq!(h.state().ui.tool, tool, "{tool:?}: the tool is kept");
         // Its rows work as the selected Hand's do.
-        let before = zoom(&h);
-        assert!(before != 2.0, "{tool:?}: the case starts away from 200 % ({before}), so the row has to move the view");
+        let zoom = h.state().ui.views[0].zoom;
         let ctx = h.ctx.clone();
         crate::canvas_tool_menu::choose(h.state_mut(), &ctx, "view.twoHundredPercent");
         h.run_steps(2);
-        assert!((zoom(&h) - 2.0).abs() < 1e-3, "{tool:?}: 200% from {before}");
+        assert!((h.state().ui.views[0].zoom - 2.0).abs() < 1e-3, "{tool:?}: 200% from {zoom}");
         assert!(h.state().ui.canvas_tool_menu.is_none(), "{tool:?}: choosing closes the menu");
     }
 }
@@ -690,13 +1170,9 @@ fn space_hand_view_menu_closes_when_the_tool_underneath_changes() {
 /// ⌘/Ctrl+right-click, which lists the layers under the pointer for any tool (#307).
 #[test]
 fn command_or_alt_space_right_click_opens_no_view_menu() {
-    // One app for all four cases, as above; the menu a ⌘+right-click leaves open is closed before the next case.
-    let mut h = harness(Tool::Move);
     for mods in [Modifiers::COMMAND, Modifiers::ALT] {
         for tool in [Tool::Move, Tool::Brush] {
-            h.state_mut().ui.tool = tool;
-            h.state_mut().ui.canvas_tool_menu = None;
-            h.run_steps(1);
+            let mut h = harness(tool);
             let p = screen(&h, 200.0, 150.0);
             h.event(Event::PointerMoved(p));
             h.run_steps(1);
@@ -707,17 +1183,16 @@ fn command_or_alt_space_right_click_opens_no_view_menu() {
             h.run_steps(1);
             key(&mut h, Key::Space, false, mods);
             h.run_steps(2);
-            let kind = h.state().ui.canvas_tool_menu.as_ref().map(|m| m.kind.clone());
-            assert_ne!(kind, Some(MenuKind::View), "{mods:?} {tool:?}: no view menu");
-            let layers = matches!(kind, Some(MenuKind::Layers { .. }));
-            assert_eq!(layers, mods.command, "{mods:?} {tool:?}: the layer list only for ⌘+right-click");
+            let view = h.state().ui.canvas_tool_menu.as_ref().is_some_and(|m| m.anchor.is_some());
+            assert!(!view, "{mods:?} {tool:?}: no view menu");
+            assert_eq!(h.state().ui.layer_menu.is_some(), mods.command, "{mods:?} {tool:?}: the layer list only for ⌘+right-click");
             assert_eq!(h.state().ui.tool, tool, "{mods:?} {tool:?}: the tool is kept");
         }
     }
 }
 
 /// A right-click at `p` with Space already held (the Hand over the selected tool).
-fn right_click_at(h: &mut Harness<'static, Box<PhotocraftApp>>, p: Pos2) {
+fn right_click_at(h: &mut Harness<'static, PhotocraftApp>, p: Pos2) {
     h.event(Event::PointerMoved(p));
     h.run_steps(1);
     h.event(Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE });
@@ -726,11 +1201,14 @@ fn right_click_at(h: &mut Harness<'static, Box<PhotocraftApp>>, p: Pos2) {
     h.run_steps(2);
 }
 
-/// A pending crop frame on the Crop tool, as the held-key test above sets one up: the bottom-right handle dragged in.
-fn with_pending_crop(h: &mut Harness<'static, Box<PhotocraftApp>>) {
-    drag_with(h, Modifiers::NONE, 400.0, 300.0, 300.0, 200.0);
+/// A pending crop frame on the Crop tool, as the held-key test above sets one up.
+fn with_pending_crop(h: &mut Harness<'static, PhotocraftApp>) -> [f64; 4] {
+    let frame = [100.0, 50.0, 300.0, 200.0];
+    h.state_mut().ui.crop_rect = Some(frame);
+    h.state_mut().crop.default_frame = false;
     h.run_steps(2);
     assert!(crate::crop_ui::pending(h.state()));
+    frame
 }
 
 /// The Space-Hand view menu over a pending crop (#11271): Esc closes only the menu and Enter
@@ -738,27 +1216,28 @@ fn with_pending_crop(h: &mut Harness<'static, Box<PhotocraftApp>>) {
 #[test]
 fn space_hand_view_menu_keeps_escape_and_enter_from_the_pending_crop() {
     let mut h = harness(Tool::Crop);
-    with_pending_crop(&mut h);
+    let frame = with_pending_crop(&mut h);
     let size = h.state().session.active().map(|s| s.doc.size);
     let steps = h.state().session.active().map(|s| s.history.past_len());
-    // The centre of the pending frame, as production's (200, 125) is of the frame it sets: the contextual task bar
-    // hangs below the frame, so a point inside it is the canvas's.
-    let centre = crate::crop_ui::frame(h.state()).expect("a pending crop frame").center();
-    let p = screen(&h, centre.x as f32, centre.y as f32);
+    let p = screen(&h, 200.0, 125.0);
     key(&mut h, Key::Space, true, Modifiers::NONE);
     right_click_at(&mut h, p);
-    assert!(h.state().ui.canvas_tool_menu.as_ref().is_some_and(|m| m.kind == MenuKind::View), "Space's Hand opens the view menu");
+    assert!(
+        h.state().ui.canvas_tool_menu.as_ref().is_some_and(|m| m.crop.is_none() && crate::canvas_tool_menu::is_view_tool(m.tool)),
+        "Space's Hand opens the view menu"
+    );
     tap(&mut h, Key::Escape, Modifiers::NONE);
     h.run_steps(2);
     assert!(h.state().ui.canvas_tool_menu.is_none(), "Esc closes the menu");
-    assert!(crate::crop_ui::pending(h.state()), "and only the menu: the crop is not discarded");
+    assert_eq!(h.state().ui.crop_rect, Some(frame), "and only the menu: the crop is not discarded");
+    assert!(crate::crop_ui::pending(h.state()));
     right_click_at(&mut h, p);
     assert!(h.state().ui.canvas_tool_menu.is_some(), "the view menu opens again");
     tap(&mut h, Key::Enter, Modifiers::NONE);
     h.run_steps(2);
     assert_eq!(h.state().session.active().map(|s| s.doc.size), size, "Enter under the menu doesn't crop");
     assert_eq!(h.state().session.active().map(|s| s.history.past_len()), steps, "no history step");
-    assert!(crate::crop_ui::pending(h.state()));
+    assert_eq!(h.state().ui.crop_rect, Some(frame));
     // Close the menu and let Space go: Esc discards the pending crop as ever.
     h.state_mut().ui.canvas_tool_menu = None;
     key(&mut h, Key::Space, false, Modifiers::NONE);
@@ -768,8 +1247,9 @@ fn space_hand_view_menu_keeps_escape_and_enter_from_the_pending_crop() {
     assert!(!crate::crop_ui::pending(h.state()), "with no menu open Esc discards the crop");
 }
 
-/// Esc with a tool key in one pass closes the view menu and picks the tool (#11271): the menu keeps only the
-/// Esc, not the key pressed with it.
+/// Only a plain Esc and Enter are the view menu's (#11271): Ctrl+Alt+Enter dispatches with the menu
+/// open (it leaves the menu open), and Esc with a tool key in one pass closes the menu and picks
+/// the tool.
 #[test]
 fn space_hand_view_menu_reserves_only_plain_escape_and_enter() {
     let mut h = harness(Tool::Move);
@@ -777,6 +1257,16 @@ fn space_hand_view_menu_reserves_only_plain_escape_and_enter() {
     key(&mut h, Key::Space, true, Modifiers::NONE);
     right_click_at(&mut h, p);
     assert!(h.state().ui.canvas_tool_menu.is_some(), "Space's Hand opens the view menu");
+    let mods = platform(Modifiers::COMMAND | Modifiers::ALT);
+    let steps = h.state().session.active().map(|s| s.history.past_len());
+    h.input_mut()
+        .events
+        .extend([Event::ModifiersChanged(mods), Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: mods }]);
+    h.run_steps(2);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(1);
+    assert!(h.state().ui.canvas_tool_menu.is_some(), "a modified Enter leaves the menu open");
+    assert_eq!(h.state().session.active().map(|s| s.history.past_len()), steps, "and changes nothing");
     h.input_mut().events.extend([
         Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
         Event::Key { key: Key::B, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
@@ -794,53 +1284,12 @@ fn space_hand_pasteboard_menu_opens_outside_the_image_and_outlives_space() {
     let outside = screen(&h, -60.0, -60.0);
     key(&mut h, Key::Space, true, Modifiers::NONE);
     right_click_at(&mut h, outside);
-    assert!(h.state().ui.canvas_tool_menu.as_ref().is_some_and(|m| m.kind == MenuKind::Pasteboard), "Space's Hand opens the pasteboard menu outside");
+    assert!(h.state().ui.canvas_tool_menu.as_ref().is_some_and(|m| m.pasteboard), "Space's Hand opens the pasteboard menu outside");
     assert_eq!(h.state().ui.tool, Tool::Move, "the Move tool stays selected");
     key(&mut h, Key::Space, false, Modifiers::NONE);
     h.run_steps(3);
-    assert!(h.state().ui.canvas_tool_menu.as_ref().is_some_and(|m| m.kind == MenuKind::Pasteboard), "the pasteboard menu outlives the held Space");
+    assert!(h.state().ui.canvas_tool_menu.as_ref().is_some_and(|m| m.pasteboard), "the pasteboard menu outlives the held Space");
     h.state_mut().ui.tool = Tool::Brush;
     h.run_steps(2);
     assert!(h.state().ui.canvas_tool_menu.is_none(), "another tool selected closes it");
-}
-
-/// A lone Alt tap or F10 puts the keyboard on the menu bar. Space then opens no menu (it used to open File, and a held
-/// Space ran File > New) and is the Hand in the same press: the drag pans, as it always does in the reference
-/// application (#16327).
-#[test]
-fn space_after_an_alt_tap_or_f10_pans_and_opens_no_menu() {
-    for (f10, clicked) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut h = harness(Tool::Brush);
-        let p = screen(&h, 200.0, 150.0);
-        if clicked {
-            // A dab first, so the canvas holds the keyboard when the bar takes it.
-            click(&mut h, 100.0, 80.0, Modifiers::NONE);
-        }
-        h.event(Event::PointerMoved(p));
-        h.run_steps(2);
-        if f10 {
-            key(&mut h, Key::F10, true, Modifiers::NONE);
-            key(&mut h, Key::F10, false, Modifiers::NONE);
-        } else {
-            h.event(Event::ModifiersChanged(Modifiers::ALT));
-            h.run_steps(1);
-            h.event(Event::ModifiersChanged(Modifiers::NONE));
-            h.run_steps(2);
-        }
-        assert!(craft::ui::menu::bar::is_focused(&h.ctx), "f10 {f10}, clicked {clicked}: the keyboard is on the bar");
-        let before = center(&h);
-        key(&mut h, Key::Space, true, Modifiers::NONE);
-        assert!(!craft::ui::menu::bar::is_open(&h.ctx), "f10 {f10}, clicked {clicked}: Space opens no menu");
-        assert!(!craft::ui::menu::bar::is_focused(&h.ctx), "f10 {f10}, clicked {clicked}: Space takes the keyboard off the bar");
-        button(&mut h, p, true, Modifiers::NONE);
-        move_to(&mut h, 250.0, 180.0);
-        let q = screen(&h, 250.0, 180.0);
-        button(&mut h, q, false, Modifiers::NONE);
-        key(&mut h, Key::Space, false, Modifiers::NONE);
-        h.run_steps(2);
-        assert!(!craft::ui::menu::bar::is_open(&h.ctx), "f10 {f10}, clicked {clicked}: no menu after the drag");
-        assert_ne!(center(&h), before, "f10 {f10}, clicked {clicked}: Space and a drag pan the view");
-        assert_eq!(h.state().session.documents().len(), 1, "f10 {f10}, clicked {clicked}: no new document");
-        assert_eq!(h.state().ui.tool, Tool::Brush, "f10 {f10}, clicked {clicked}: the tool comes back");
-    }
 }

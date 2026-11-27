@@ -248,6 +248,57 @@ pub fn warm_shared() {
     let _ = try_shared();
 }
 
+/// A [`rescan_shared_fonts`] worker is running.
+#[cfg(not(target_arch = "wasm32"))]
+static RESCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Picks up fonts installed since launch, without a restart (#2403): scans the font folders again
+/// on a background thread and adds the new files to [`shared`], which moves
+/// [`fonts::shared_generation`] so the font menus list them, then calls `on_new_fonts` (the UI
+/// repaints there) if it found any. Font menus call it when they open. Does nothing on the web,
+/// in tests, while the launch scan is still running, or while a rescan is. Fonts removed since
+/// launch stay listed until the next launch.
+pub fn rescan_shared_fonts(on_new_fonts: impl FnOnce() + Send + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    drop(on_new_fonts);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::Ordering;
+        if !uses_system_fonts() {
+            return;
+        }
+        let Some(engine) = try_shared() else {
+            return;
+        };
+        if RESCANNING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        /// Clears [`RESCANNING`] however the worker ends.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                RESCANNING.store(false, Ordering::SeqCst);
+            }
+        }
+        let done = Done;
+        let spawned = std::thread::Builder::new().name("photocraft-font-rescan".into()).spawn(move || {
+            let _done = done;
+            let now = std::time::SystemTime::now();
+            // The directory walk runs without the lock; only new files are loaded under it.
+            let files: Vec<_> = fonts::system_font_files()
+                .into_iter()
+                .filter(|p| std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| fonts::font_file_settled(t, now)))
+                .collect();
+            let added = engine.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fonts.add_font_files(files);
+            if added > 0 {
+                on_new_fonts();
+            }
+        });
+        // No thread: `done` was dropped with the closure, and the next menu opening retries.
+        drop(spawned);
+    }
+}
+
 mod warm {
     use std::sync::{Mutex, OnceLock, PoisonError};
     use std::thread::JoinHandle;

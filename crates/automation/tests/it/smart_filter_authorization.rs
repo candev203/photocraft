@@ -1,5 +1,4 @@
 //! Stored smart-filter parameters must not grant automation ambient filesystem access.
-use photocraft_engine::actions_cmds::ActionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,12 +7,7 @@ use crate::smart_filter_fixture as fixture;
 use fixture::{Fixture, assert_denied, cube, path_params};
 use photocraft_automation::{Headless, workspace::authorize_desktop_engine_step};
 use photocraft_doc::LayerContent;
-use photocraft_engine::{
-    Session,
-    actions_cmds::{Action, ActionStep},
-    jobs::Started,
-    smart_cmds,
-};
+use photocraft_engine::{Session, actions_cmds::Action, jobs::Started, smart_cmds};
 use serde_json::json;
 
 #[test]
@@ -44,14 +38,10 @@ fn action_playback_cannot_hide_a_smart_filter_path_edit() {
     let f = Fixture::new();
     let (mut h, layer) = f.setup(false);
     let doc = h.session.active().unwrap().doc.clone();
-    h.session
-        .actions_mut()
-        .list
-        .push(Action::new(
-            "edit filter",
-            vec![ActionStep::new("layer.smartFilter.setParams", json!({"layer": layer.0, "params": path_params(false, &f.outside("white.png"))}))],
-        ))
-        .unwrap();
+    h.session.actions.list.push(Action::new(
+        "edit filter",
+        vec![("layer.smartFilter.setParams".into(), json!({"layer": layer.0, "params": path_params(false, &f.outside("white.png"))}))],
+    ));
     let result = h.session.execute("actions.play", json!({"action": "edit filter"})).unwrap();
     assert!(result["failed"]["error"].as_str().unwrap().contains("ambient filesystem"), "{result}");
     assert!(Arc::ptr_eq(&doc, &h.session.active().unwrap().doc));

@@ -36,6 +36,10 @@ pub enum Fold<'a> {
     /// parts show what is under them, as Warp mode's preview draws them. The map is where a
     /// source point lands without the warp: the identity for a layer, a smart object's placement.
     Stack(&'a (dyn Fn(f64, f64) -> (f64, f64) + Sync)),
+    /// Cells whose source centre the predicate accepts are drawn after (over) the rest, wherever
+    /// the map folds one onto another: Perspective Warp keeps the content inside its planes over
+    /// content extrapolated outside them.
+    Front(&'a (dyn Fn(f64, f64) -> bool + Sync)),
 }
 
 impl Fold<'_> {
@@ -100,6 +104,18 @@ pub fn place_source_projective(
 /// added; pixels outside the warped area are transparent.
 pub fn warp_mesh_surface(src: &Surface, src_rect: Rect, f: &(dyn Fn(f64, f64) -> (f64, f64) + Sync), interp: Interp) -> Surface {
     mesh(src, src_rect, f, Fold::Rows, interp, &Interrupt::NONE)
+}
+
+/// [`warp_mesh_surface`] with a depth order: cells whose source centre `front` accepts are drawn
+/// after (over) the rest ([`Fold::Front`]).
+pub fn warp_mesh_surface_layered(
+    src: &Surface,
+    src_rect: Rect,
+    f: &(dyn Fn(f64, f64) -> (f64, f64) + Sync),
+    front: &(dyn Fn(f64, f64) -> bool + Sync),
+    interp: Interp,
+) -> Surface {
+    mesh(src, src_rect, f, Fold::Front(front), interp, &Interrupt::NONE)
 }
 
 /// [`warp_mesh_surface`] with folds stacked as `fold` says, reporting progress per destination
@@ -182,13 +198,20 @@ fn mesh(src: &Surface, src_rect: Rect, f: &(dyn Fn(f64, f64) -> (f64, f64) + Syn
     // Drawn in row order; for a fold, a tile where two parts of the picture meet is drawn again in
     // [`cell_order`], each cell's two triangles ranked together.
     let mut tris = Vec::with_capacity(nx * ny * 2);
+    // Cells `Fold::Front` accepts, drawn last so they cover the others.
+    let mut over = Vec::new();
     for j in 0..ny {
         for i in 0..nx {
             let a = j * w1 + i;
-            tris.push([a, a + 1, a + w1 + 1]);
-            tris.push([a, a + w1 + 1, a + w1]);
+            let cell = [[a, a + 1, a + w1 + 1], [a, a + w1 + 1, a + w1]];
+            let on_top = match fold {
+                Fold::Front(front) => front(f64::from(src_rect.x0) + sw * (i as f64 + 0.5) / nx as f64, f64::from(src_rect.y0) + sh * (j as f64 + 0.5) / ny as f64),
+                _ => false,
+            };
+            if on_top { over.extend(cell) } else { tris.extend(cell) }
         }
     }
+    tris.extend(over);
     let rank = || -> Vec<u32> {
         let Fold::Stack(rest) = fold else { return Vec::new() };
         let pos: Vec<[f64; 2]> = verts.iter().map(|(d, _)| *d).collect();

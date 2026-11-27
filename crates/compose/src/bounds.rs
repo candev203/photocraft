@@ -12,6 +12,9 @@ struct Entry {
     tile: Weak<Tile>,
     /// Content bounds inside the tile (tile-local), for one default pixel.
     default: Box<[u8]>,
+    /// The alpha sample width it was scanned with (a shared uniform tile can serve surfaces of
+    /// formats with and without alpha).
+    alpha: Option<usize>,
     bounds: Option<(u16, u16, u16, u16)>,
 }
 
@@ -42,6 +45,15 @@ pub(crate) fn purge() {
 
 /// `Surface::content_bounds`, cached per tile.
 pub fn content_bounds(s: &Surface) -> Rect {
+    cached_bounds(s, None)
+}
+
+/// `Surface::visible_bounds` (fully transparent pixels left out), cached per tile.
+pub fn visible_bounds(s: &Surface) -> Rect {
+    cached_bounds(s, s.alpha_bytes())
+}
+
+fn cached_bounds(s: &Surface, alpha: Option<usize>) -> Rect {
     if s.tile_count() == 0 {
         return Rect::EMPTY;
     }
@@ -56,14 +68,15 @@ pub fn content_bounds(s: &Surface) -> Rect {
     let mut out = Rect::EMPTY;
     for (coord, t) in s.tiles() {
         let key = Arc::as_ptr(t) as usize;
-        let hit = c.entries.get(&key).filter(|e| e.tile.upgrade().is_some_and(|u| Arc::ptr_eq(&u, t)) && *e.default == *dp).map(|e| e.bounds);
+        let hit =
+            c.entries.get(&key).filter(|e| e.tile.upgrade().is_some_and(|u| Arc::ptr_eq(&u, t)) && *e.default == *dp && e.alpha == alpha).map(|e| e.bounds);
         let b = match hit {
             Some(b) => b,
             None => {
                 let generation = photocraft_raster::spill::read_error_generation();
-                let b = t.content_bounds(&dp);
+                let b = t.content_bounds_alpha(&dp, alpha);
                 if photocraft_raster::spill::check_since(generation).is_ok() && t.scratch_health().is_ok() {
-                    c.entries.insert(key, Entry { tile: Arc::downgrade(t), default: dp.clone().into_boxed_slice(), bounds: b });
+                    c.entries.insert(key, Entry { tile: Arc::downgrade(t), default: dp.clone().into_boxed_slice(), alpha, bounds: b });
                 }
                 b
             }

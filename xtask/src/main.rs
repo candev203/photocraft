@@ -7,7 +7,6 @@ mod cache_units;
 mod cargo_env;
 mod corpus;
 mod corpus_pins;
-#[cfg(feature = "framework-checks")]
 mod i18n_report;
 mod ico;
 mod layers;
@@ -30,7 +29,6 @@ usage: cargo xtask <command>
 
 commands:
   layers          enforce the crate dependency layering (docs/architecture.md §3)
-  egui-fork       fail unless Cargo.lock takes every egui package from the craft framework's egui fork
   panel-commands  fail on a shell click handler that changes the document or session directly instead of
                   dispatching a command id (allowlist: xtask/src/panel_commands.rs)
   test-binaries   fail on a single-file test binary (crates/*/tests/*.rs): integration tests are modules of tests/it/main.rs
@@ -39,7 +37,7 @@ commands:
                   one per optional web feature)
   test            workspace tests (cargo nextest when installed, else cargo test), then doctests
   ci [lint | archive [--gpu-shard] | build | tests [--from <dir> [--shard <k>]] [--gpu | --no-gpu] | <step>]
-                  the CI gate: fmt --check, egui-fork, clippy -D warnings, layers, panel-commands, scorecard --check,
+                  the CI gate: fmt --check, clippy -D warnings, layers, panel-commands, scorecard --check,
                   tests (nextest --profile ci), panic_hunt, doctests, wasm and the i18n-report, with --locked
                   --features heif (stops at first failure). The gate splits it over its jobs: `lint` runs the
                   steps that need no test build; `archive` builds the tests into the nextest archive at
@@ -86,7 +84,6 @@ fn main() -> ExitCode {
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let result = match args.first().map(String::as_str) {
         Some("layers") => cmd_layers(),
-        Some("egui-fork") => cmd_egui_fork(),
         Some("panel-commands") => panel_commands::run(&root()),
         Some("test-binaries") => test_binaries::run(&root()),
         Some("wasm") => cmd_wasm(),
@@ -96,7 +93,7 @@ fn main() -> ExitCode {
         Some("test-corpus") => corpus::test_cmd(&rest),
         Some("stats") => stats::run(&root(), rest.contains(&"--exact")),
         Some("parity") => cmd_parity(),
-        Some("i18n-report") => cmd_i18n_report(),
+        Some("i18n-report") => i18n_report::run(&root()),
         Some("perf") => perf::run(&root(), &rest),
         Some("scorecard") => scorecard::run(&root(), &rest),
         Some("version") => version::run(&root(), &rest),
@@ -148,40 +145,6 @@ pub fn metadata() -> Result<serde_json::Value, String> {
 pub fn target_dir() -> Result<PathBuf, String> {
     let m = metadata()?;
     m.get("target_directory").and_then(serde_json::Value::as_str).map(PathBuf::from).ok_or_else(|| "cargo metadata: no target_directory".into())
-}
-
-/// Two egui revisions in one build give two incompatible `Ui` types, so the workspace's egui
-/// `[patch]` must name the revision the craft framework is built with.
-#[cfg(feature = "framework-checks")]
-fn cmd_egui_fork() -> Result<(), String> {
-    let path = root().join("Cargo.lock");
-    let lock = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    craft::egui_fork::check_lockfile(&lock)?;
-    println!("OK: every egui package comes from {} at {}.", craft::egui_fork::GIT, craft::egui_fork::REV);
-    Ok(())
-}
-
-#[cfg(feature = "framework-checks")]
-fn cmd_i18n_report() -> Result<(), String> {
-    i18n_report::run(&root())
-}
-
-// An explicitly minimal xtask can still run either check when asked for it.
-#[cfg(not(feature = "framework-checks"))]
-fn run_framework_check(name: &str) -> Result<(), String> {
-    let mut c = cargo();
-    c.args(["run", "--locked", "-p", "xtask", "--features", "framework-checks", "--", name]);
-    run(c, name)
-}
-
-#[cfg(not(feature = "framework-checks"))]
-fn cmd_egui_fork() -> Result<(), String> {
-    run_framework_check("egui-fork")
-}
-
-#[cfg(not(feature = "framework-checks"))]
-fn cmd_i18n_report() -> Result<(), String> {
-    run_framework_check("i18n-report")
 }
 
 fn cmd_layers() -> Result<(), String> {
@@ -352,9 +315,8 @@ type StepFn = fn(&CiOptions) -> Result<(), String>;
 type CiPlan = Vec<(&'static str, StepFn)>;
 
 /// The CI gate's steps, in the order `cargo xtask ci` runs them.
-const CI_STEPS: [(&str, Part, StepFn); 12] = [
+const CI_STEPS: [(&str, Part, StepFn); 11] = [
     ("fmt", Part::Lint, step_fmt),
-    ("egui-fork", Part::Lint, |_| cmd_egui_fork()),
     ("clippy", Part::Lint, step_clippy),
     ("layers", Part::Lint, |_| cmd_layers()),
     ("panel-commands", Part::Lint, |_| panel_commands::run(&root())),
@@ -391,7 +353,7 @@ fn step_doctest(o: &CiOptions) -> Result<(), String> {
 
 fn step_i18n(_: &CiOptions) -> Result<(), String> {
     // Lists missing translations for the log; a missing string shows in English, so it never fails CI.
-    if let Err(e) = cmd_i18n_report() {
+    if let Err(e) = i18n_report::run(&root()) {
         eprintln!("warning: i18n report failed: {e}");
     }
     Ok(())

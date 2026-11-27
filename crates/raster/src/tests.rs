@@ -1175,6 +1175,27 @@ fn cancelled_row_write_stops_during_tile_and_preserves_surface() {
     assert!(std::sync::Arc::ptr_eq(surface.tiles.values().next().unwrap(), before.tiles.values().next().unwrap()));
 }
 
+/// Erased pixels (alpha 0) that keep their colour don't show on a transparent surface, though
+/// they are still stored content; a surface without alpha counts every differing pixel.
+#[test]
+fn fully_transparent_pixels_do_not_show() {
+    for format in [PixelFormat::RGBA8, PixelFormat::RGBA16, PixelFormat::RGBA32F, PixelFormat::GRAYA8] {
+        let mut s = Surface::new(format);
+        let n = format.channels();
+        let mut erased = vec![1.0; n];
+        erased[n - 1] = 0.0;
+        let mut shown = vec![0.5; n];
+        shown[n - 1] = 0.01;
+        s.write_pixel(10, 10, &shown);
+        s.write_pixel(300, 400, &erased);
+        assert_eq!(s.visible_bounds(), Rect::new(10, 10, 11, 11), "{format:?}");
+        assert_eq!(s.content_bounds(), Rect::new(10, 10, 301, 401), "{format:?}");
+    }
+    let mut gray = Surface::new(PixelFormat::GRAY8);
+    gray.write_pixel(300, 400, &[0.5]);
+    assert_eq!(gray.visible_bounds(), Rect::new(300, 400, 301, 401));
+}
+
 /// Pre-fast-path `decode_tile_row_rgba` fallback (`read_samples` + `to_rgba`), retained as the
 /// bitwise reference oracle across the full 16-bit (`0..=65535`) sample range and release bench.
 fn legacy_read_rgba_into(surface: &Surface, r: Rect, out: &mut [[f32; 4]]) {

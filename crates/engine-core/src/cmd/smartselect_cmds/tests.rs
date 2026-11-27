@@ -1,5 +1,4 @@
 use super::*;
-use crate::smartselect_cmds::SmartSelectExt;
 use photocraft_algo::segment::Rng;
 
 /// A document whose background shows `px(x, y)` (RGB, 0–1), at the given depth.
@@ -188,22 +187,22 @@ fn object_finder_cache_serves_the_whole_object_until_pixels_change() {
     let d = s.active().unwrap();
     let doc = std::sync::Arc::clone(&d.doc);
     let target = sampled_target(&doc, d.active_layer, false);
-    assert!(s.object_finder().lookup(&doc, target, 100.0, 80.0).is_none());
+    assert!(s.object_finder.lookup(&doc, target, 100.0, 80.0).is_none());
     let r = std::sync::Arc::new(find_object(&doc, d.active_layer, false, 100.0, 80.0).unwrap());
-    s.object_finder_mut().insert(&doc, target, std::sync::Arc::clone(&r));
+    s.object_finder.insert(&doc, target, std::sync::Arc::clone(&r));
     // Any point on the object hits; the background and another target miss.
-    assert!(std::sync::Arc::ptr_eq(&s.object_finder().lookup(&doc, target, 120.0, 90.0).unwrap(), &r));
-    assert!(s.object_finder().lookup(&doc, target, 3.0, 3.0).is_none());
-    assert!(s.object_finder().lookup(&doc, Some(LayerId(u64::MAX)), 100.0, 80.0).is_none());
+    assert!(std::sync::Arc::ptr_eq(&s.object_finder.lookup(&doc, target, 120.0, 90.0).unwrap(), &r));
+    assert!(s.object_finder.lookup(&doc, target, 3.0, 3.0).is_none());
+    assert!(s.object_finder.lookup(&doc, Some(LayerId(u64::MAX)), 100.0, 80.0).is_none());
     // The click reuses it, and a selection-only edit keeps it.
     s.execute("select.object", json!({"point": [110, 70]})).unwrap();
-    assert_eq!(s.object_finder().len(), 1);
+    assert_eq!(s.object_finder.len(), 1);
     s.execute("select.deselect", json!({})).unwrap();
     let d = s.active().unwrap();
-    assert!(s.object_finder().lookup(&std::sync::Arc::clone(&d.doc), target, 100.0, 80.0).is_some());
+    assert!(s.object_finder.lookup(&std::sync::Arc::clone(&d.doc), target, 100.0, 80.0).is_some());
     // A pixel edit drops it.
     s.execute("paint.pencil", json!({"points": [[5, 5], [30, 5]], "size": 4, "color": "#000000"})).unwrap();
-    assert!(s.object_finder().is_empty());
+    assert!(s.object_finder.is_empty());
 }
 
 #[test]
@@ -252,6 +251,43 @@ fn select_subject_centred_object() {
     assert!(s.active().unwrap().doc.selection.is_none());
 }
 
+/// Select Subject reads the active layer, not the composite: a photo placed over another
+/// one selects its own subject only, not the subject below it nor its whole rectangle.
+#[test]
+fn select_subject_samples_the_active_layer_only() {
+    let (w, h) = (400, 200);
+    let below = |x: i32, y: i32| (x - 100) * (x - 100) + (y - 100) * (y - 100) <= 50 * 50;
+    let photo = Rect::new(200, 20, 380, 180);
+    let above = |x: i32, y: i32| (x - 290) * (x - 290) + (y - 100) * (y - 100) <= 45 * 45;
+    let nz = noise_field(w, h, 3);
+    let mut s = session_with(w, h, 8, |x, y| {
+        let n = 0.04 * nz[(y * w + x) as usize];
+        if below(x as i32, y as i32) { [0.9, 0.3 + n, 0.1] } else { [0.95, 0.95 - n, 0.9] }
+    });
+    s.execute("layer.new.layer", json!({})).unwrap();
+    let id = s.active().unwrap().active_layer.unwrap();
+    s.edit("paint", |doc, _| {
+        let l = doc.layer_mut(id).unwrap().surface_mut().unwrap();
+        let mut data = Vec::new();
+        for y in photo.y0..photo.y1 {
+            for x in photo.x0..photo.x1 {
+                let n = 0.04 * nz[(y as u32 * w + x as u32) as usize];
+                data.extend_from_slice(&if above(x, y) { [0.2 + n, 0.7, 0.3, 1.0] } else { [0.3, 0.4 + n, 0.75, 1.0] });
+            }
+        }
+        l.write_region(photo, &data);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.subject", json!({})).unwrap();
+    let v = sel_iou(&s, w as i32, h as i32, above);
+    assert!(v > 0.85, "IoU {v}");
+    assert!(cov(&s, 100, 100) < 0.5, "the subject of the layer below was selected");
+    // Sample All Layers reads the composite and finds the subject below too.
+    s.execute("select.subject", json!({"sampleAllLayers": true})).unwrap();
+    assert!(cov(&s, 100, 100) >= 0.5);
+}
+
 /// Select Subject looks at the selected layer only; with no layer selected it looks at the
 /// whole image.
 #[test]
@@ -262,7 +298,10 @@ fn select_subject_samples_the_selected_layer_else_the_composite() {
     s.execute("paint.pencil", json!({"points": [[10, 10], [30, 10]], "size": 3, "color": "#000000"})).unwrap();
     s.execute("select.subject", json!({})).unwrap();
     assert!(cov(&s, 100, 80) < 0.5, "the disc on the layer below was selected");
-    s.execute("select.deselect", json!({})).unwrap();
+    // The search keeps to the layer's own pixels, so the thin stroke may select nothing.
+    if s.active().unwrap().doc.selection.is_some() {
+        s.execute("select.deselect", json!({})).unwrap();
+    }
     // No layer selected: the whole image, so the disc is found.
     s.execute("select.deselectLayers", json!({})).unwrap();
     s.execute("select.subject", json!({})).unwrap();
@@ -279,7 +318,7 @@ fn select_subject_repeat_reuses_the_mask_until_pixels_change() {
         s.active().unwrap().doc.selection.as_ref().unwrap().read_region_into(Rect::new(0, 0, 200, 160), &mut v);
         v
     };
-    let cached = |s: &Session| s.slot_or_default::<SubjectCache>().region.clone().unwrap();
+    let cached = |s: &Session| s.subject_cache.region.clone().unwrap();
     s.execute("select.subject", json!({})).unwrap();
     let (first, mask) = (sel(&s), cached(&s));
     s.execute("select.deselect", json!({})).unwrap();
@@ -297,7 +336,7 @@ fn select_subject_repeat_reuses_the_mask_until_pixels_change() {
         Ok(())
     })
     .unwrap();
-    assert!(s.slot_or_default::<SubjectCache>().region.is_none());
+    assert!(s.subject_cache.region.is_none());
     s.execute("select.subject", json!({})).unwrap();
     // Recomputed on the edited pixels (one changed pixel may move the edge a little).
     assert!(!std::sync::Arc::ptr_eq(&mask, &cached(&s)));

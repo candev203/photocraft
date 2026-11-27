@@ -232,10 +232,18 @@ pub fn magic_wand(px: &[[f32; 4]], area: Rect, seed: (i32, i32), tolerance: f32,
     m
 }
 
-/// How many levels past the tolerance the anti-aliased fringe fades over, from fully selected to
-/// nothing. Measured in the reference application (#11776): 3 levels past gives 251, 5 gives
-/// 249 and 123 gives 110; a straight fade to zero at 216 levels gives all three.
-const FRINGE_LEVELS: f32 = 216.0;
+/// Steps the anti-aliased fringe fades over, from fully selected to nothing. The reference
+/// application counts the levels past the tolerance in steps of 127/256 of a level, rounded up,
+/// and the fringe reaches nothing at 79 steps (158 levels past the tolerance).
+///
+/// Measured on a layer mask the reference application saved itself: Tolerance 32, Anti-alias and
+/// Contiguous on, a click on the white background of a 3258 x 4344 photo of gold lettering,
+/// Inverse, Add Layer Mask. This rule gives every one of its 14,152,752 mask pixels exactly
+/// (96,966 of them partly selected: 252 for 1 or 2 levels past, 249 for 3 or 4, 161 for 57,
+/// 48 for 127 to 129, 3 for 157, none from 158 on). Only Tolerance 32 and a white click are
+/// measured this way. #11776's colour-sampler readings on a grey ramp (251 at 3 levels past,
+/// 110 at 123) disagree with this rule, which gives 249 and 55 there.
+const FRINGE_STEPS: f32 = 79.0;
 
 /// Coverage (0–255) of an anti-aliased fringe pixel: a neighbour of the region whose most
 /// different colour channel is `over` levels past the tolerance, and `alpha` (0–255) the lower
@@ -243,7 +251,9 @@ const FRINGE_LEVELS: f32 = 216.0;
 /// softens only the pixels just outside it, fading with the distance past the tolerance; a
 /// neighbour without colour (transparent, next to a shape on its own layer) gets none.
 fn fringe_coverage(over: f32, alpha: f32) -> u8 {
-    let k = (1.0 - over.max(0.0) / FRINGE_LEVELS).clamp(0.0, 1.0) * (alpha / 255.0).clamp(0.0, 1.0);
+    // The small allowance keeps whole levels whole when a float picture gives 34.99998.
+    let steps = ((over - 1e-3).max(0.0) * 127.0 / 256.0).ceil();
+    let k = (1.0 - steps / FRINGE_STEPS).clamp(0.0, 1.0) * (alpha / 255.0).clamp(0.0, 1.0);
     (k * 255.0).round() as u8
 }
 

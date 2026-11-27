@@ -1,8 +1,8 @@
 use super::import::{
-    CHANNELS, CUSTOM_CELL, CUSTOM_OFFSET, CUSTOM_SCALE, DIFFUSE_MODES, EXTRUDE_DEPTH, EXTRUDE_DEPTHS, EXTRUDE_SIZE, EXTRUDE_TYPES, GALLERY_COMMAND, Known,
-    LENSES, MEZZOTINT_TYPES, NO_OPTIONS, OFFSET_FILL, POLAR_MODE, RADIAL_METHOD, RADIAL_QUALITY, RIPPLE_SIZE, SMART_BLUR_MODE, SMART_BLUR_QUALITY,
-    SMART_SHARPEN, SPHERIZE_MODE, TILE_COUNT, TILE_FILLS, TILE_OFFSET, TRACE_EDGES, UNDEFINED_AREAS, WAVE_TYPE, WIND_DIRECTIONS, WIND_METHODS, ZIGZAG_STYLE,
-    colour_rgbc, enum_param, from_hex, gallery_item, known_by_command, pf_range, pi_range, seed_param,
+    BRIGHTNESS_MODE_MODERN, CHANNELS, COLOR_BALANCE_TONES, CUSTOM_CELL, CUSTOM_OFFSET, CUSTOM_SCALE, DIFFUSE_MODES, EXTRUDE_DEPTH, EXTRUDE_DEPTHS,
+    EXTRUDE_SIZE, EXTRUDE_TYPES, GALLERY_COMMAND, Known, LENSES, MEZZOTINT_TYPES, NO_OPTIONS, OFFSET_FILL, POLAR_MODE, RADIAL_METHOD, RADIAL_QUALITY,
+    RIPPLE_SIZE, SMART_BLUR_MODE, SMART_BLUR_QUALITY, SMART_SHARPEN, SPHERIZE_MODE, TILE_COUNT, TILE_FILLS, TILE_OFFSET, TRACE_EDGES, UNDEFINED_AREAS,
+    WAVE_TYPE, WIND_DIRECTIONS, WIND_METHODS, ZIGZAG_STYLE, colour_rgbc, enum_param, from_hex, gallery_item, known_by_command, pf_range, pi_range, seed_param,
 };
 use super::placed::enumv;
 use super::{
@@ -26,6 +26,55 @@ pub(crate) fn blend_options(f: &SmartFilter) -> Value {
 }
 
 /// Parameter keys that are bookkeeping, not filter settings.
+/// The `ClrB` descriptor for `image.adjustments.colorBalance` params `p`, as Photoshop writes it.
+fn color_balance_fltr(mut d: Descriptor, p: &J) -> Result<Descriptor, String> {
+    if let Some(k) =
+        p.as_object().and_then(|o| o.keys().find(|k| !is_meta(k) && !COLOR_BALANCE_TONES.iter().any(|(_, n)| n == k) && *k != "preserveLuminosity"))
+    {
+        return Err(format!("Color Balance setting `{k}` has no PSD equivalent"));
+    }
+    for (key, param) in COLOR_BALANCE_TONES {
+        let tone = match p.get(param) {
+            None | Some(J::Null) => vec![0.0; 3],
+            Some(J::Array(a)) if a.len() == 3 => a
+                .iter()
+                .map(|v| v.as_f64().filter(|v| v.is_finite()))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(format!("Color Balance `{param}` must be three numbers"))?,
+            Some(_) => return Err(format!("Color Balance `{param}` must be three numbers")),
+        };
+        d = d.with(key, Value::List(tone.into_iter().map(|v| Value::Integer(v.round().clamp(-100.0, 100.0) as i32)).collect()));
+    }
+    let preserve = match p.get("preserveLuminosity") {
+        None | Some(J::Null) => true,
+        Some(v) => v.as_bool().ok_or("Color Balance `preserveLuminosity` must be true or false")?,
+    };
+    Ok(d.with("PrsL", Value::Boolean(preserve)))
+}
+
+/// The `BrgC` descriptor for `image.adjustments.brightnessContrast` params `p`, as Photoshop 2025
+/// writes it: `brightnessMode` only when the legacy algorithm is off.
+fn brightness_contrast_fltr(d: Descriptor, p: &J) -> Result<Descriptor, String> {
+    if let Some(k) = p.as_object().and_then(|o| o.keys().find(|k| !is_meta(k) && !matches!(k.as_str(), "brightness" | "contrast" | "legacy"))) {
+        return Err(format!("Brightness/Contrast setting `{k}` has no PSD equivalent"));
+    }
+    let legacy = match p.get("legacy") {
+        None | Some(J::Null) => false,
+        Some(v) => v.as_bool().ok_or("Brightness/Contrast `legacy` must be true or false")?,
+    };
+    // The engine's ranges; PSD stores whole levels.
+    let brightness = pf(p, "brightness", 0.0).round().clamp(-150.0, 150.0) as i32;
+    let contrast = pf(p, "contrast", 0.0).round().clamp(if legacy { -100.0 } else { -50.0 }, 100.0) as i32;
+    let d = d.with("Brgh", Value::Integer(brightness)).with("Cntr", Value::Integer(contrast));
+    let d = if legacy {
+        d
+    } else {
+        let (t, v) = BRIGHTNESS_MODE_MODERN;
+        d.with("brightnessMode", Value::Enumerated { type_id: Id::new(t), value: Id::new(v) })
+    };
+    Ok(d.with("useLegacy", Value::Boolean(legacy)))
+}
+
 pub(crate) fn is_meta(k: &str) -> bool {
     k == "layer" || k.starts_with("__")
 }
@@ -242,6 +291,8 @@ fn fltr_for(k: &Known, p: &J) -> Result<Option<Descriptor>, String> {
         "Clds" | "DfrC" => d.with("FlRs", seed_param(p)),
         "Lvls" => d.with("Adjs", adjustments(p, false)?),
         "Crvs" => d.with("Adjs", adjustments(p, true)?),
+        "ClrB" => color_balance_fltr(d, p)?,
+        "BrgC" => brightness_contrast_fltr(d, p)?,
         "adaptCorrect" => {
             if p.as_object().is_some_and(|o| o.keys().any(|k| !is_meta(k))) {
                 return Err("only default Shadows/Highlights settings are written to PSD".into());

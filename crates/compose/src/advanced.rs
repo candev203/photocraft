@@ -71,8 +71,10 @@ fn mix(a: [f32; 4], b: [f32; 4], k: f32) -> [f32; 4] {
     [c(0), c(1), c(2), alpha.min(1.0)]
 }
 
-/// Whether any Advanced Blending option changes how `layer` (with its clipping group `clipped`)
-/// composites. The GPU compositor sends such documents to this CPU path.
+/// Whether any Advanced Blending option this module handles changes how `layer` (with its
+/// clipping group `clipped`) composites. The GPU compositor sends such documents to this CPU path.
+/// Blend Interior Effects as Group is not one of them: it is part of the effect pipeline
+/// ([`effects::composite_with_effects`]), which the GPU mirrors.
 pub fn advanced_active(layer: &Layer, clipped: &[Layer]) -> bool {
     let a = &layer.advanced;
     if a.is_default() {
@@ -81,11 +83,7 @@ pub fn advanced_active(layer: &Layer, clipped: &[Layer]) -> bool {
     let fx = effects::has_effects(layer);
     // Transparency Shapes Layer off changes the special eight's blend itself (#5692).
     let shapeless_blend = crate::psblend::fill_is_special(layer.blend) && !matches!(layer.content, LayerContent::Adjustment(_));
-    a.knockout != Knockout::None
-        || clips_individually(layer, clipped)
-        || (a.blend_interior && fx)
-        || (!a.transparency_shapes && (fx || shapeless_blend))
-        || hides_effects(layer)
+    a.knockout != Knockout::None || clips_individually(layer, clipped) || (!a.transparency_shapes && (fx || shapeless_blend)) || hides_effects(layer)
 }
 
 /// Whether the layer's effects (or knockout) cover the whole layer: Transparency Shapes Layer

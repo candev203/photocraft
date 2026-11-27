@@ -760,7 +760,9 @@ impl BezierMesh {
     /// Pulls the surface point at normalised `(s, t)` by `d`, as dragging the grid anywhere inside
     /// a patch does in other editors. `base` is the control grid at the start of the drag.
     ///
-    /// Two parts. The surrounding grid follows loosely: every interior anchor within about two cells
+    /// A grid cut into several patches keeps every anchor in place and bends only the grabbed patch
+    /// ([`pull_patch`](Self::pull_patch)), as Photoshop does once a warp has splits. A one-patch
+    /// grid works in two parts. The surrounding grid follows loosely: every interior anchor within about two cells
     /// moves by a share of `d` that fades with distance. The picture's outer border stays pinned
     /// (the picture keeps filling its frame) unless the grab is within a
     /// few percent of it, and then it follows more and more. Each anchor
@@ -786,6 +788,16 @@ impl BezierMesh {
         let anchor = |ai: usize, aj: usize| base.get(3 * aj * nx + 3 * ai).copied().unwrap_or([0.0; 2]);
         let at0 = self.eval(s, t);
         let target = [at0[0] + d[0], at0[1] + d[1]];
+        // A grid cut into several patches (Split, a Ctrl-click) keeps every anchor where it is, as
+        // Photoshop does: only the grabbed patch bends.
+        // A grab right on an anchor has nothing else to move: that anchor follows, as below.
+        if cols > 1 || rows > 1 {
+            let to_border = s.min(1.0 - s).min(t.min(1.0 - t));
+            if self.pull_patch(pi, pj, ba, bb, s, t, target, (1.0 - to_border / BORDER_ZONE).clamp(0.0, 1.0)) {
+                return;
+            }
+            self.points.copy_from_slice(base);
+        }
         // The grabbed patch's size and its "interior-ness": 1 in the middle, 0 on its edges.
         let mut size = 1.0f64;
         for k in 0..2 {
@@ -917,6 +929,61 @@ impl BezierMesh {
         }
     }
 
+    /// [`pull`](Self::pull) on a grid of several patches: the grabbed patch `(pi, pj)` (with the
+    /// Bernstein weights `ba`, `bb` of the grab inside it) bends so `(s, t)` lands on `target`, and no
+    /// anchor moves. Its four inner control points and the handles along its four sides share the
+    /// work by how much each pulls the grabbed point, so a grab near a side bends that side (the
+    /// handles at its ends turn, the anchors stay) and one in the middle mostly the inside. Sides on
+    /// the picture's border take part by `near_border` (they stay put for a grab further in, so the
+    /// picture keeps filling its frame). The grid lines stay smooth through their anchors: the
+    /// neighbouring patches bend with the turned handles.
+    #[allow(clippy::too_many_arguments)]
+    fn pull_patch(&mut self, pi: usize, pj: usize, ba: [f64; 4], bb: [f64; 4], s: f64, t: f64, target: [f64; 2], near_border: f64) -> bool {
+        let (nx, cols, rows) = (self.nx(), self.us.len() - 1, self.vs.len() - 1);
+        // Each free point: its index, its share of a step, and how much it moves the grabbed point.
+        let mut free: Vec<(usize, f64, f64)> = Vec::with_capacity(12);
+        for (j, &wb) in bb.iter().enumerate() {
+            for (i, &wa) in ba.iter().enumerate() {
+                let on_side = [(i == 0, pi == 0), (i == 3, pi + 1 == cols), (j == 0, pj == 0), (j == 3, pj + 1 == rows)];
+                // The patch's corners are anchors.
+                if (i == 0 || i == 3) && (j == 0 || j == 3) {
+                    continue;
+                }
+                let border = on_side.iter().any(|(side, picture)| *side && *picture);
+                let w = wa * wb * if border { near_border } else { 1.0 };
+                if w > 0.0 {
+                    free.push(((3 * pj + j) * nx + 3 * pi + i, w, wa * wb));
+                }
+            }
+        }
+        // Normalised by how far a step moves the grabbed point, so a step closes the gap exactly.
+        // Not by the shares squared: with the border sides damped by `near_border`, a step then
+        // overshot by up to 1 / `near_border`, and past twice the gap each of the 60 steps grew the
+        // error, flinging the handles thousands of pixels off (a grab near a 1-column grid's side).
+        let norm: f64 = free.iter().map(|f| f.1 * f.2).sum();
+        // Grabbed on an anchor (or a border side further in than it may bend): nothing to pull.
+        if !norm.is_finite() || norm <= 1e-6 {
+            return false;
+        }
+        for _ in 0..60 {
+            let now = self.eval(s, t);
+            let rem = [target[0] - now[0], target[1] - now[1]];
+            if rem[0].hypot(rem[1]) < 1e-9 {
+                break;
+            }
+            for (idx, w, _) in &free {
+                if let Some(p) = self.points.get_mut(*idx) {
+                    p[0] += rem[0] * w / norm;
+                    p[1] += rem[1] * w / norm;
+                }
+            }
+            for _ in 0..3 {
+                self.smooth_lines((3 * pi).saturating_sub(3), 3 * pi + 7, (3 * pj).saturating_sub(3), 3 * pj + 7);
+            }
+        }
+        true
+    }
+
     /// Makes the tangent equal on both sides of every interior grid line, for the control points
     /// in columns `i0..i1` and rows `j0..j1` (exclusive ends, clamped to the grid): each pair of
     /// handles takes the average of the two tangents it had.
@@ -949,12 +1016,13 @@ impl BezierMesh {
         }
     }
 
-    /// Drags control point `index` by `d` from the grid `base` it had when the drag began, keeping
-    /// the surface smooth across the grid lines:
-    /// - an anchor moves with the eight points around it, as one block;
-    /// - a handle moves with the two points beside it across its line, and the handle opposite
-    ///   it on the same anchor turns the other way (with its two neighbours), so the line keeps
-    ///   passing straight through the anchor instead of creasing there.
+    /// Drags control point `index` by `d` from the grid `base` it had when the drag began:
+    /// - an anchor moves with the eight points around it (its handles among them), as one block;
+    /// - a handle follows the pointer, and the handle opposite it on the same anchor turns to stay
+    ///   in line with it, keeping its own length, as in Photoshop: the line runs smoothly through
+    ///   the anchor instead of bending sharply there. An anchor on the grid's border has no handle
+    ///   on the other side. The two hidden points beside each handle across its line come along,
+    ///   so the surface stays smooth across that line.
     pub fn drag_point(&mut self, base: &[[f64; 2]], index: usize, d: [f64; 2]) {
         if base.len() != self.points.len() || index >= base.len() || !d.iter().all(|v| v.is_finite()) {
             return;
@@ -962,6 +1030,15 @@ impl BezierMesh {
         self.points.copy_from_slice(base);
         let (nx, ny) = (self.nx(), self.ny());
         let (i, j) = (index % nx, index / nx);
+        let at = |i: isize, j: isize| (i >= 0 && j >= 0 && (i as usize) < nx && (j as usize) < ny).then(|| base.get(j as usize * nx + i as usize)).flatten();
+        // How far the handle at `o` moves to stay in line with the dragged one, through the anchor
+        // at `a`, keeping its length. None without one (the border), or when either has no length.
+        let opposite = |a: (isize, isize), o: (isize, isize)| -> Option<[f64; 2]> {
+            let (a, o, h) = (at(a.0, a.1)?, at(o.0, o.1)?, base.get(index)?);
+            let v = [h[0] + d[0] - a[0], h[1] + d[1] - a[1]];
+            let (lv, lo) = (v[0].hypot(v[1]), (o[0] - a[0]).hypot(o[1] - a[1]));
+            (lv > 1e-9 && lo > 1e-9).then(|| [a[0] - v[0] / lv * lo - o[0], a[1] - v[1] / lv * lo - o[1]])
+        };
         let mut shift = |i: isize, j: isize, d: [f64; 2]| {
             if i >= 0 && j >= 0 && (i as usize) < nx && (j as usize) < ny {
                 let p = &mut self.points[j as usize * nx + i as usize];
@@ -970,8 +1047,6 @@ impl BezierMesh {
             }
         };
         let (ii, jj) = (i as isize, j as isize);
-        // Spans either side of interior knot `k`.
-        let span = |knots: &[f64], k: usize| (k > 0 && k + 1 < knots.len()).then(|| (knots[k] - knots[k - 1], knots[k + 1] - knots[k]));
         match (i % 3, j % 3) {
             (0, 0) => {
                 for dj in -1..=1 {
@@ -980,28 +1055,26 @@ impl BezierMesh {
                     }
                 }
             }
-            // A handle along a vertical line: it takes the two points beside it across the line.
-            (0, r) => {
+            // A handle along a vertical line: it takes the two points beside it across the line, and
+            // so does the opposite handle, on the anchor's other side along the line.
+            (0, _) => {
+                let (aj, oj) = if j % 3 == 1 { (jj - 1, jj - 2) } else { (jj + 1, jj + 2) };
+                let turn = opposite((ii, aj), (ii, oj));
                 for di in -1..=1 {
                     shift(ii + di, jj, d);
-                }
-                // The opposite handle of the same anchor turns the other way.
-                if let Some((hl, hr)) = span(&self.vs, j / 3 + usize::from(r == 2)) {
-                    let (other, k) = if r == 1 { (jj - 2, hl / hr) } else { (jj + 2, hr / hl) };
-                    for di in -1..=1 {
-                        shift(ii + di, other, [-d[0] * k, -d[1] * k]);
+                    if let Some(t) = turn {
+                        shift(ii + di, oj, t);
                     }
                 }
             }
             // A handle along a horizontal line, likewise.
-            (r, 0) => {
+            (_, 0) => {
+                let (ai, oi) = if i % 3 == 1 { (ii - 1, ii - 2) } else { (ii + 1, ii + 2) };
+                let turn = opposite((ai, jj), (oi, jj));
                 for dj in -1..=1 {
                     shift(ii, jj + dj, d);
-                }
-                if let Some((hl, hr)) = span(&self.us, i / 3 + usize::from(r == 2)) {
-                    let (other, k) = if r == 1 { (ii - 2, hl / hr) } else { (ii + 2, hr / hl) };
-                    for dj in -1..=1 {
-                        shift(other, jj + dj, [-d[0] * k, -d[1] * k]);
+                    if let Some(t) = turn {
+                        shift(oi, jj + dj, t);
                     }
                 }
             }

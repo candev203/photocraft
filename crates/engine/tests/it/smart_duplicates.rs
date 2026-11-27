@@ -38,9 +38,10 @@ fn contents_pixel(s: &Session, id: u64) -> [f32; 4] {
 fn editing_original_updates_duplicate_contents() {
     for depth in [8, 16, 32] {
         let (mut s, original, duplicate) = session(depth);
-        // The sibling may be nested and have its own placement and smart filters.
+        // The sibling may be nested and have its own placement and smart filters. A fractional
+        // move re-renders it (a whole-pixel one only shifts the render, as the Move tool does).
         s.execute("filter.blur.gaussianBlur", json!({"radius": 1})).unwrap();
-        s.execute("edit.transform", json!({"layer": duplicate, "matrix": [1, 0, 0, 1, 2, 1]})).unwrap();
+        s.execute("edit.transform", json!({"layer": duplicate, "matrix": [1, 0, 0, 1, 2.5, 1]})).unwrap();
         let instance = smart(&s, duplicate).clone();
         s.edit("group", |doc, _| {
             let copy = doc.remove(LayerId(duplicate)).unwrap();

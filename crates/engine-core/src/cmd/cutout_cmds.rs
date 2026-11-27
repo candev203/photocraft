@@ -17,7 +17,7 @@ const CMD: &str = "layer.removeBackground";
 
 /// Edge refinement after Select Subject: a narrow smart radius and a little smoothing, so soft
 /// edges and hair get partial coverage instead of a hard cut.
-const REFINE: RefineParams = RefineParams { radius: 2.0, smart_radius: true, smooth: 10.0, feather: 0.5, contrast: 10.0, shift_edge: 0.0 };
+pub(crate) const REFINE: RefineParams = RefineParams { radius: 2.0, smart_radius: true, smooth: 10.0, feather: 0.5, contrast: 10.0, shift_edge: 0.0 };
 
 /// Remove Background needs an unlocked pixel layer.
 fn check(doc: &Document, l: &Layer) -> std::result::Result<(), String> {
@@ -40,7 +40,7 @@ fn enabled(s: &Session) -> std::result::Result<(), String> {
 /// doesn't fill the canvas (placed, or the canvas grown) would otherwise stand out from the
 /// empty canvas around it as the subject, and the mask would reveal its whole rectangle, which a
 /// Stroke then outlines (#8235). The whole canvas when sampling all layers.
-fn subject_area(l: &Layer, canvas: Rect, sample_all: bool) -> Rect {
+pub(crate) fn subject_area(l: &Layer, canvas: Rect, sample_all: bool) -> Rect {
     let Some(s) = l.surface().filter(|_| !sample_all) else { return canvas };
     let empty_around = s.format().alpha && s.default_pixel().last().is_some_and(|a| *a <= 0.0);
     let b = s.content_bounds().intersect(&canvas);
@@ -55,15 +55,19 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let sample_all = p.get("sampleAllLayers").and_then(Value::as_bool).unwrap_or(false);
     let refine = p.get("refine").and_then(Value::as_bool).unwrap_or(true);
     let area = subject_area(layer, doc.bounds(), sample_all);
+    let backend = crate::matting_cmds::backend_param(CMD, p)?;
     crate::jobs::edit_job(
         s,
         "Remove Background",
         move |doc, _, ctx| {
-            // Cancel reaches the min cuts inside Select Subject, so Esc doesn't wait for them.
-            let found = ctx
-                .stage(0.1, 0.6, "Finding subject", |ctl| with_doc_sampler(doc, Some(id), sample_all, |smp, _| subject::select_subject_with(smp, area, ctl)))
-                .map_err(|_| EngineError::Cancelled)?;
-            let region = found.ok_or_else(|| EngineError::Other("no subject found".into()))?;
+            let found = with_doc_sampler(doc, Some(id), sample_all, |smp, _| {
+                crate::matting_cmds::find(backend, CMD, smp, area, None, ctx, (0.1, 0.6), || {
+                    // Cancel reaches the min cuts inside Select Subject, so Esc doesn't wait for them.
+                    ctx.stage(0.1, 0.6, "Finding subject", |ctl| subject::select_subject_with(smp, area, ctl)).map_err(|_| EngineError::Cancelled)
+                })
+            })?;
+            let (used, model_error) = (found.backend, found.model_error);
+            let region = found.region.ok_or_else(|| EngineError::Other("no subject found".into()))?;
             let mut surface = matting::region_surface(&region);
             if ctx.cancelled() {
                 return Err(EngineError::Cancelled);
@@ -82,9 +86,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             doc.layer_mut(id).ok_or(EngineError::NoLayer(id))?.mask = Some(mask);
             doc.selection = None;
             let b = surface.content_bounds();
-            Ok([b.x0, b.y0, b.width() as i32, b.height() as i32])
+            Ok(([b.x0, b.y0, b.width() as i32, b.height() as i32], used, model_error))
         },
-        move |bounds| json!({ "layer": id.0, "bounds": bounds }),
+        move |(bounds, used, model_error)| json!({ "layer": id.0, "bounds": bounds, "backend": used, "modelError": model_error }),
     )
 }
 
@@ -95,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
         label: "Remove Background",
         menu: &[],
         shortcut: None,
-        params: r##"{"layer":id?,"sampleAllLayers":bool=false,"refine":bool=true} → {layer,bounds} (adds a layer mask from Select Subject; the Background becomes a normal layer)"##,
+        params: r##"{"layer":id?,"sampleAllLayers":bool=false,"refine":bool=true,"backend":"auto|classical|model"="auto"} → {layer,bounds,backend,modelError} (adds a layer mask from Select Subject; the Background becomes a normal layer; auto runs the neural model when its weights are installed)"##,
         enabled,
         run,
         journal: true,

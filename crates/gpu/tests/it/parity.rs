@@ -1840,6 +1840,15 @@ fn effect_cases() -> Vec<(&'static str, Vec<Effect>)> {
                 ..bevel(BevelStyle::InnerBevel, true, 7.0, 1.0)
             })],
         ),
+        // The texture raises the whole map; the outside half still ends at the bevel's own
+        // (softened) reach on both renderers, not at the effect region's edge.
+        (
+            "emboss texture",
+            vec![Effect::BevelEmboss(Bevel {
+                texture: Some(photocraft_doc::BevelTexture { name: "checker".into(), id: String::new(), scale: 1.0, depth: 1.0, invert: false, link: true, phase: (0.0, 0.0) }),
+                ..bevel(BevelStyle::Emboss, true, 7.0, 2.0)
+            })],
+        ),
         (
             "bevel contour",
             vec![Effect::BevelEmboss(Bevel {

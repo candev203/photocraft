@@ -1,10 +1,12 @@
-use super::batch::tile_grid;
+use super::batch::{batch_kernel, batch_runs, tile_grid};
 use super::consts::{ACC_FORMAT, CHUNK, CHUNK_UNIFORM, FX_BUDGET, MAX_PATTERN_TEXTURE_BYTES, OP_UNIFORM, PAGE, PATTERN_BUDGET, RESIDENT_BUDGET};
 use super::kit::{Kit, tex_entry, uniform_entry};
 use super::paging::{cell_rect, field_reaches, first_error, grid_rects};
-use super::pipelines::{NO_EFFECT_MAPS, Pipelines};
+#[cfg(not(target_arch = "wasm32"))]
+use super::pipelines::FIRST;
+use super::pipelines::{NO_EFFECT_MAPS, PIPELINES_WARMING, Pipelines};
 use super::textures::{FxEntry, Resident, Tex, TexKind};
-use super::{Compositor, DeviceHealth, DocId, Document, Fault, HashMap, LayerContent, Plan, Rect, Role, TILE_SIZE, Unsupported, fx, plan, prefix, timing};
+use super::{Compositor, DeviceHealth, DocId, Document, Fault, HashMap, Kernel, LayerContent, Plan, Rect, Role, TILE_SIZE, Unsupported, fx, plan, prefix, timing};
 
 /// Classification of a synchronous compositor pipeline build failure.
 ///
@@ -38,6 +40,54 @@ fn classify_build_diagnostic(diagnostic: &str) -> BuildFailureKind {
     // FXC's X3507 diagnostic is a concrete shader compilation failure observed when
     // compiling generated compositor shaders. Do not classify generic validation text.
     if diagnostic.contains("X3507") { BuildFailureKind::DeterministicShaderCompilation } else { BuildFailureKind::TransientOrUnknown }
+}
+
+/// A pipeline build error, classified.
+#[cfg(not(target_arch = "wasm32"))]
+fn pipeline_failure(e: String) -> BuildFailure {
+    BuildFailure { kind: classify_build_diagnostic(&e), message: format!("couldn't build the compositor's pipelines: {e}") }
+}
+
+/// Run `build` on a dedicated Rayon pool of `threads` (with `false`), or on this thread one
+/// pipeline after another (with `true`) when the pool can't be created. The dedicated pool keeps
+/// shader compilation from occupying workers needed by CPU compositing.
+#[cfg(not(target_arch = "wasm32"))]
+fn on_build_pool(threads: usize, build: impl Fn(bool) -> Option<String> + Sync) -> Option<String> {
+    match rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).thread_name(|index| format!("photocraft-gpu-build-{index}")).build() {
+        Ok(pool) => pool.install(|| build(false)),
+        Err(e) => {
+            log::warn!("GPU compositor: couldn't create dedicated build pool; building sequentially: {e}");
+            build(true)
+        }
+    }
+}
+
+/// The pipelines [`Compositor::try_new_warming`] left to build: [`Warmup::finish`] builds them.
+/// Dropped unfinished (a panic), it ends the warm-up, so renders build what they need themselves.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Warmup {
+    pipelines: std::sync::Arc<Pipelines>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Warmup {
+    /// Build the remaining pipelines on this thread, one kernel at a time, those refused renders
+    /// needed first, calling `progress` after each kernel. Then every render may draw on the GPU
+    /// again. Returns the first error a pipeline other than an effect map's raised, classified as
+    /// by [`Compositor::try_new_with_format_threads_classified`].
+    pub fn finish(self, device: &wgpu::Device, progress: impl FnMut()) -> Result<(), BuildFailure> {
+        match self.pipelines.warm(device, progress) {
+            None => Ok(()),
+            Some(e) => Err(pipeline_failure(e)),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Warmup {
+    fn drop(&mut self) {
+        self.pipelines.end_warming();
+    }
 }
 
 impl Compositor {
@@ -85,18 +135,76 @@ impl Compositor {
     pub fn try_new_with_format_threads_classified(device: &wgpu::Device, acc_format: wgpu::TextureFormat, threads: usize) -> Result<Self, BuildFailure> {
         let comp = Self::try_new_with_format(device, acc_format).map_err(|e| BuildFailure { kind: BuildFailureKind::TransientOrUnknown, message: e.0 })?;
         let pipelines = &comp.kit.pipelines;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).thread_name(|index| format!("photocraft-gpu-build-{index}")).build();
-        let error = match pool {
-            Ok(pool) => pool.install(|| pipelines.build_all(device, false)),
-            Err(e) => {
-                log::warn!("GPU compositor: couldn't create dedicated build pool; building sequentially: {e}");
-                pipelines.build_all(device, true)
+        match on_build_pool(threads, |sequential| pipelines.build_all(device, sequential)) {
+            None => Ok(comp),
+            Some(e) => Err(pipeline_failure(e)),
+        }
+    }
+
+    /// [`Compositor::try_new_with_format_threads_classified`] that returns once the pipelines of
+    /// plain layers are built, six of about thirty (FXC compiles them one at a time, about 8 s in
+    /// all on DX12, #6419), with a [`Warmup`] to build the rest on the same thread afterwards.
+    /// Until it finishes, a render that needs a pipeline still missing is refused with
+    /// [`PIPELINES_WARMING`] before it touches anything ([`Compositor::pipelines_ready`]), so
+    /// the caller draws that refresh on the CPU instead of compiling on its own thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_new_warming(device: &wgpu::Device, acc_format: wgpu::TextureFormat, threads: usize) -> Result<(Self, Warmup), BuildFailure> {
+        let comp = Self::try_new_with_format(device, acc_format).map_err(|e| BuildFailure { kind: BuildFailureKind::TransientOrUnknown, message: e.0 })?;
+        let pipelines = comp.kit.pipelines.clone();
+        pipelines.begin_warming();
+        // Dropped on an error below, it ends the warm-up again.
+        let warmup = Warmup { pipelines: pipelines.clone() };
+        match on_build_pool(threads, |sequential| pipelines.build_matching(device, sequential, |k| FIRST.contains(&k))) {
+            None => Ok((comp, warmup)),
+            Some(e) => Err(pipeline_failure(e)),
+        }
+    }
+
+    /// `Err` with [`PIPELINES_WARMING`] while a [`Warmup`] hasn't built a pipeline a render of
+    /// `doc` draws with; the warm-up builds those next. [`Self::render`] and [`Self::encode`]
+    /// check it before they touch anything, so a refused refresh keeps every cache. Always `Ok`
+    /// when no warm-up is running.
+    pub fn pipelines_ready(&self, doc: &Document) -> Result<(), Unsupported> {
+        let pipelines = &self.kit.pipelines;
+        if !pipelines.warming() {
+            return Ok(());
+        }
+        // A document the planner refuses is refused by the render itself, with its own reason.
+        let Ok(p) = plan(doc) else { return Ok(()) };
+        let missing: Vec<Kernel> = Self::kernels_for(doc, &p).into_iter().filter(|&k| !pipelines.built(k)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        pipelines.want(&missing);
+        Err(Unsupported(PIPELINES_WARMING.into()))
+    }
+
+    /// The kernels a render of `p` draws with: its passes', each run of plain layers the executor
+    /// joins (`batch_runs`) by the kernel it draws that run with (`batch_kernel`, as `cells`
+    /// does), and its effect maps' stages.
+    fn kernels_for(doc: &Document, p: &Plan<'_>) -> Vec<Kernel> {
+        let mut out: Vec<Kernel> = Vec::new();
+        let mut add = |k: Kernel| {
+            if !out.contains(&k) {
+                out.push(k);
             }
         };
-        match error {
-            None => Ok(comp),
-            Some(e) => Err(BuildFailure { kind: classify_build_diagnostic(&e), message: format!("couldn't build the compositor's pipelines: {e}") }),
+        let runs = batch_runs(p);
+        let mut i = 0;
+        while let Some(pass) = p.passes.get(i) {
+            let run = runs.get(i).copied().unwrap_or(1).max(1);
+            match p.passes.get(i..i + run) {
+                Some(joined) if run > 1 => add(batch_kernel(joined)),
+                _ => add(pass.kernel),
+            }
+            i += run;
         }
+        for f in &p.fx {
+            for prog in Self::fx_programs(doc, f) {
+                prog.stages.iter().for_each(|s| add(s.kernel));
+            }
+        }
+        out
     }
 
     /// Create a compositor whose accumulation/render-target format is `acc_format`. Pass
@@ -356,18 +464,23 @@ impl Compositor {
 
     /// How far beyond a page cell the effect maps of `f` must be computed to be exact in it.
     pub(crate) fn fx_apron(doc: &Document, f: &plan::FxLayer<'_>) -> i32 {
+        let progs = Self::fx_programs(doc, f);
+        let want = field_reaches(&progs);
+        // Distance fields are exact one pixel inside the window they are computed from.
+        progs.iter().map(|p| p.reach(&|k| want.get(&k).copied().unwrap_or(0))).max().unwrap_or(0).saturating_add(2)
+    }
+
+    /// The map programs of `f`'s enabled effects, as `fx_passes` builds them (it anchors bevel
+    /// textures where the layer's effects are, which moves the pattern, not the stages).
+    fn fx_programs(doc: &Document, f: &plan::FxLayer<'_>) -> Vec<fx::MapProgram> {
         let vector_shape = matches!(f.layer.content, LayerContent::Shape(_)) && photocraft_compose::effect_outline(f.layer).is_none();
-        let progs: Vec<fx::MapProgram> = f
-            .layer
+        f.layer
             .effects
             .items
             .iter()
             .filter(|e| e.enabled())
-            .map(|e| fx::program_with(e, &doc.global_light, vector_shape, &doc.patterns, (0.0, 0.0)))
-            .collect();
-        let want = field_reaches(&progs);
-        // Distance fields are exact one pixel inside the window they are computed from.
-        progs.iter().map(|p| p.reach(&|k| want.get(&k).copied().unwrap_or(0))).max().unwrap_or(0).saturating_add(2)
+            .map(|e| fx::program_with(e, &doc.global_light, vector_shape, &doc.patterns, (0.0, 0.0), fx::top_stroke(f.layer)))
+            .collect()
     }
 
     /// Effect maps must fit in textures (per page cell when the region exceeds the limit), and
@@ -384,17 +497,7 @@ impl Compositor {
                 }
             }
             for e in f.layer.effects.items.iter().filter(|e| e.enabled()) {
-                // Effect noise is speckled in the CPU maps; keep CPU and GPU identical by
-                // rendering noise-carrying effects on the CPU path.
-                let noisy = match e {
-                    photocraft_doc::Effect::DropShadow(s) | photocraft_doc::Effect::InnerShadow(s) => s.noise > 0.0,
-                    photocraft_doc::Effect::OuterGlow(g) | photocraft_doc::Effect::InnerGlow(g) => g.noise > 0.0,
-                    _ => false,
-                };
-                if noisy {
-                    return Err(Unsupported(format!("effect noise on `{}` uses the CPU path", f.layer.name)));
-                }
-                for s in fx::program_with(e, &doc.global_light, false, &doc.patterns, (0.0, 0.0)).stages {
+                for s in fx::program_with(e, &doc.global_light, false, &doc.patterns, (0.0, 0.0), fx::top_stroke(f.layer)).stages {
                     if s.lut.as_ref().is_some_and(|l| l.len() > 4096) {
                         return Err(Unsupported(format!("effect blur on `{}` too wide for the GPU path", f.layer.name)));
                     }

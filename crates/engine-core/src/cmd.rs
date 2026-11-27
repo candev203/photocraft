@@ -64,6 +64,7 @@ pub mod frame_cmds;
 pub mod fx_view_cmds;
 pub mod fx_visibility_cmds;
 pub mod gallery_cmds;
+pub mod genai_cmds;
 #[cfg(test)]
 mod gradient_alpha_method_tests;
 pub mod gradient_fill_cmds;
@@ -91,7 +92,9 @@ mod layer_references;
 pub mod layer_xmp_cmds;
 pub mod lens_cmds;
 pub mod magnetic_cmds;
+pub mod mask_move_cmds;
 pub mod mask_view_cmds;
+pub mod matting_cmds;
 pub mod migrate_cmds;
 pub mod mode_cmds;
 pub mod multichannel_cmds;
@@ -151,6 +154,7 @@ mod type_indexed_mode_tests;
 pub mod type_mask_cmds;
 pub mod type_spell_cmds;
 pub mod type_styles_cmds;
+pub mod updates_cmds;
 pub mod variables_cmds;
 mod vector_clipboard;
 pub mod vector_cmds;
@@ -159,6 +163,9 @@ pub mod vp_cmds;
 pub mod warp_cmds;
 pub mod web_cmds;
 pub mod wia_cmds;
+pub mod wl_cmds;
+pub mod wl_dpi_cmds;
+pub mod wl_export_layers_cmds;
 
 pub(crate) use adjust_params::inject_kind;
 use adjust_params::{adjust_mode, destructive_adjust, doc_mode, new_adjustment};
@@ -172,6 +179,8 @@ pub(crate) use ops::{layer_copy, translate_layer, translate_layer_wrapped};
 use params::{bad, set_clipped};
 pub(crate) use params::{check_f32_values, cmyk_param, color_param, int, int_i32, parse_hex, u32_id, u32_id_param};
 pub use photocraft_color::blend::parse_blend;
+/// The name build/full's UI calls `parse_blend` by.
+pub use photocraft_color::blend::parse_blend as blend_from_str;
 
 pub use crate::registry::{CommandSpec, list_entry, list_entry_matches, search_keywords};
 pub use crate::registry::{command_specs, find};
